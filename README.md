@@ -14,7 +14,7 @@
 
 [![Odoo 18 Backend Demo - ibns_smart_ops](https://img.youtube.com/vi/3zt5PyM0UMo/hqdefault.jpg)](https://youtu.be/3zt5PyM0UMo)
 
-> ▶️ **[Watch Technical Demo Video (35s)](https://youtu.be/3zt5PyM0UMo)** — *Execution of 32 automated HttpCase integration tests (`0 failed`), embedded OpenStreetMap visualization, Haversine geofencing audit, and automated invoice creation (`account.move`).*
+> ▶️ **[Watch Technical Demo Video (35s)](https://youtu.be/3zt5PyM0UMo)** — *Execution of automated HttpCase integration tests (expanded to 38 test suites, `0 failed`), embedded OpenStreetMap visualization, Haversine geofencing audit, and automated invoice creation (`account.move`).*
 
 ---
 
@@ -74,9 +74,9 @@ All controller endpoints are decorated with `save_session=False`, ensuring Odoo 
 | ![Tampilan Peta Outlet & Validasi Geofencing SFA](docs/screenshots/01-odoo-sfa-location.png) | ![Verifikasi REST API JSON & Geofencing Response](docs/screenshots/02-api-json-verification.png) |
 | *Embedded OpenStreetMap iframe with GPS coordinates, geofence radius, and Google Maps integration* | *SFA REST API execution test, geofence verified JSON response, and authenticated user attribution* |
 
-### 2. Automated Test Suite Execution (32 Tests Pass)
-![Hasil Eksekusi 32 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
-*Execution of all 32 integration test suites (HttpCase) in Odoo 18: 0 failed, 0 errors (100% passing).*
+### 2. Automated Test Suite Execution (38 Tests Pass)
+![Hasil Eksekusi 38 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
+*Execution of all 38 integration test suites (HttpCase) in Odoo 18: 0 failed, 0 errors (100% passing, expanded from 32 to 38 test suites).*
 
 ---
 
@@ -133,6 +133,16 @@ Authorization: Bearer <YOUR_SFA_API_KEY>
 ```http
 X-IBNS-KEY: <YOUR_SFA_API_KEY>
 ```
+
+#### Multi-Company Preference Header (`X-Company-Id`)
+The `X-Company-Id` header is **optional** for multi-company operations:
+```http
+X-Company-Id: <COMPANY_ID>
+```
+- **Purpose**: Explicitly selects the active operating company context when the authenticated user possesses access to multiple companies (`user.company_ids`).
+- **Validation**: Must be a positive integer. Non-numeric strings, decimals, or values $\le 0$ are rejected with **HTTP 400 Bad Request** (`"Invalid X-Company-Id header: must be a positive integer"`).
+- **Security Boundary**: If the requested company ID does not exist or falls outside the user's authorized company list (`user.company_ids`), the request is rejected with **HTTP 403 Forbidden** (`"Forbidden: You do not have access to the requested company"`).
+- **Default Behavior**: If omitted, the context defaults to `user.company_id` or the primary company in `user.company_ids`.
 
 #### Idempotency Header Semantics (`X-Idempotency-Key`)
 The `X-Idempotency-Key` header is **optional yet strongly recommended** for data-mutating endpoints such as invoice creation (`POST /api/v1/sfa/invoices`):
@@ -290,16 +300,24 @@ If an identical `X-Idempotency-Key` is replayed:
 ```
 
 #### Standard Error Responses
+- **400 Bad Request (Invalid Company Header)**:
+  `{"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}` *(validated in test_33)*
 - **400 Bad Request (Non-Finite Number: NaN / Infinity / $\le$ 0)**:
   `{"status": "error", "message": "amount must be a finite number greater than zero"}`
 - **400 Bad Request (Validation / Relationship Failure)**:
   `{"status": "error", "message": "Sale order does not belong to the specified partner"}` or `{"status": "error", "message": "Malformed JSON in request body"}`
 - **401 Unauthorized (Missing or Invalid Token)**:
   `{"status": "error", "message": "Unauthorized: Invalid or inactive API key"}`
+- **403 Forbidden (Non-SFA Group Authorization Rejection)**:
+  `{"status": "error", "message": "Forbidden: User does not have SFA API access"}` *(validated in test_36)*
+- **403 Forbidden (Cross-Company Access Violation)**:
+  `{"status": "error", "message": "Forbidden: You do not have access to the requested company"}` *(validated in test_33)*
 - **403 Forbidden (RBAC Access Violation)**:
   `{"status": "error", "message": "Forbidden: Insufficient permissions to create or post invoices"}`
 - **404 Not Found (Resource / Outlet Not Found or Archived)**:
   `{"status": "error", "message": "Outlet not found or archived"}` *(validated in test_08 & test_28)*
+- **409 Conflict (Idempotency Request Parameter Mismatch)**:
+  `{"status": "error", "message": "Idempotency key already used with different request parameters"}` *(validated in test_35)*
 - **409 Conflict (Cross-Company Idempotency Key Collision / Database Constraint Violation)**:
   `{"status": "error", "message": "Idempotency key collision or database constraint violated"}` *(validated in test_26)*
 - **429 Too Many Requests (Rate Guard Limit Exceeded)**:
@@ -376,7 +394,7 @@ For headless backend-to-backend integrations without interactive user accounts:
 
 ## 🧪 Automated Test Suite Execution Guide
 
-This module is accompanied by a **32 integration test suite** executed automatically via Odoo's `HttpCase` test runner ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
+This module is accompanied by a **38 integration test suite** executed automatically via Odoo's `HttpCase` test runner ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
 
 ### 1. Run Complete Test Suite
 Execute the following command in your terminal:
@@ -423,6 +441,12 @@ docker compose exec web /entrypoint.sh odoo -d odoo --http-port=8070 --test-tags
 30. `test_30`: **Driver Name Spoofing Prevention**: Verifies Record Rule enforcement on foreign key `driver_id = user.id` (`Many2one('res.users')`); shipments with plain text `driver_name` cannot be hijacked by unassigned drivers, and user profile modifications cannot compromise another driver's tasks.
 31. `test_31`: **Security Rules noupdate Flag Verification**: Verifies all module `ir.rule` records maintain `noupdate=False` so that module upgrades (`-u`) reliably update security policies, while protected integration accounts remain shielded (`noupdate=True`).
 32. `test_32`: **Sales Order Invoicing & Auto-Reconciliation**: Verifies invoice generation via `sale_order_id` (including strict rejection of booleans, non-integers, missing IDs, and partner mismatches), automated multi-line invoice creation via `sale_order._create_invoices()`, auto-posting with `sfa_idempotency_key` persistence, and automatic reconciliation of picking `delivered_vs_invoiced_status` to `fully_reconciled`.
+33. `test_33`: **Strict X-Company-Id Header Validation**: Verifies format and boundary validation of the `X-Company-Id` header in `_get_user_env()`; invalid formats (`"abc"`, `""`, `"-1"`, `"1.5"`, booleans) are rejected with HTTP 400 (`"Invalid X-Company-Id header: must be a positive integer"`), nonexistent company IDs or IDs outside `user.company_ids` are rejected with HTTP 403 (`"Forbidden: You do not have access to the requested company"`), and valid authorized company IDs process successfully (HTTP 200).
+34. `test_34`: **Multi-Company Sales Order Invoicing & Shared Partner**: Verifies `sale_order_id` invoice generation in multi-company environments; shared customers (`company_id=False`) with Sales Orders belonging to Company B are successfully invoiced under Company B's `company_id` and journal (HTTP 201), users lacking access to the SO's company are rejected with HTTP 403, and sales orders producing split multiple invoices are rejected with HTTP 400.
+35. `test_35`: **Idempotency Payload Mismatch & AccessError Masking**: Verifies replaying an `X-Idempotency-Key` with altered request parameters (different `amount` or `partner_id`) is rejected with HTTP 409 Conflict (`"Idempotency key already used with different request parameters"`), whereas identical payloads return an HTTP 200 replay; also confirms HTTP 403 responses mask internal ORM technical identifiers (`res.partner`, `sale.order`, `account.move`, `record rules`).
+36. `test_36`: **Non-SFA User Rejection (HTTP 403)**: Verifies SFA group authorization in `_authenticate_request()`; standard internal users (belonging only to `base.group_user`, without SFA groups or `base.group_system`) possessing valid Native API Keys are rejected with HTTP 403 (`"Forbidden: User does not have SFA API access"`) across all SFA endpoints without leaking internal group/module names, while drivers and administrators authenticate successfully (HTTP 200).
+37. `test_37`: **System Key Fallback to Dedicated Service User**: Verifies system integration key fallback authentication when `sfa_api_user_id` configuration is empty/False; requests automatically transition safely to the technical service user (`ibns_smart_ops.user_sfa_api_service`) with attribution `"authenticated_user": "SFA API System Service"` (HTTP 200), and are cleanly rejected with HTTP 401 when the service user is deactivated (`active=False`).
+38. `test_38`: **Haversine Antipodal Coordinates & Domain Error Prevention**: Verifies trigonometric clamping (`a = min(1.0, max(0.0, a))`) in Haversine distance calculations when processing extreme antipodal GPS coordinates (e.g., `12.345678, 98.765432` vs `-12.345678, -81.234568`) without raising `ValueError: math domain error`, ensuring check-in endpoints return HTTP 200 with an exact calculated antipodal distance of 20,015,086.8 meters.
 
 ---
 
@@ -456,7 +480,7 @@ addons/ibns_smart_ops/
 │   └── ir.model.access.csv      # ACL model access per group (no unrestricted unlink)
 ├── tests/
 │   ├── __init__.py
-│   └── test_sfa_api.py          # 32 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   └── test_sfa_api.py          # 38 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
 └── views/
     ├── account_move_views.xml   # Inherited account.move form view displaying sfa_idempotency_key in Accounting Info
     ├── delivery_route_views.xml # Form & list inherit stock.picking: TMS tab & Delivered vs Invoiced badge

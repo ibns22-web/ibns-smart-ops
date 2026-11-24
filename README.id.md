@@ -14,7 +14,7 @@
 
 [![Odoo 18 Backend Demo - ibns_smart_ops](https://img.youtube.com/vi/3zt5PyM0UMo/hqdefault.jpg)](https://youtu.be/3zt5PyM0UMo)
 
-> ▶️ **[Tonton Video Demo Teknis (35 Detik)](https://youtu.be/3zt5PyM0UMo)** — *Eksekusi 32 Automated HttpCase Integration Tests (`0 failed`), visualisasi OpenStreetMap tersemat, audit Geofencing Haversine, dan pembuatan faktur otomatis (`account.move`).*
+> ▶️ **[Tonton Video Demo Teknis (35 Detik)](https://youtu.be/3zt5PyM0UMo)** — *Eksekusi automated HttpCase Integration Tests (kini diperluas menjadi 38 test suites, `0 failed`), visualisasi OpenStreetMap tersemat, audit Geofencing Haversine, dan pembuatan faktur otomatis (`account.move`).*
 
 ---
 
@@ -74,9 +74,9 @@ Semua endpoint didekorasi dengan `save_session=False`, memastikan Odoo tidak mem
 | ![Tampilan Peta Outlet & Validasi Geofencing SFA](docs/screenshots/01-odoo-sfa-location.png) | ![Verifikasi REST API JSON & Geofencing Response](docs/screenshots/02-api-json-verification.png) |
 | *Iframe OpenStreetMap tersemat dengan koordinat GPS, radius geofence, dan integrasi Google Maps* | *Verifikasi eksekusi REST API SFA, respon JSON geofence verified, dan atribusi pengguna* |
 
-### 2. Hasil Eksekusi Automated Test Suite (32 Tests Pass)
-![Hasil Eksekusi 32 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
-*Eksekusi seluruh 32 integration test suite (HttpCase) di lingkungan Odoo 18: 0 failed, 0 errors (100% lulus).*
+### 2. Hasil Eksekusi Automated Test Suite (38 Tests Pass)
+![Hasil Eksekusi 38 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
+*Eksekusi seluruh 38 integration test suite (HttpCase) di lingkungan Odoo 18: 0 failed, 0 errors (100% lulus, diperluas dari 32 menjadi 38 test suites).*
 
 ---
 
@@ -133,6 +133,16 @@ Authorization: Bearer <YOUR_SFA_API_KEY>
 ```http
 X-IBNS-KEY: <YOUR_SFA_API_KEY>
 ```
+
+#### Header Preferensi Perusahaan (`X-Company-Id`)
+Header `X-Company-Id` bersifat **opsional** untuk mendukung operasional multi-perusahaan (*multi-company environment*):
+```http
+X-Company-Id: <COMPANY_ID>
+```
+- **Fungsi**: Menentukan perusahaan aktif (*active company*) saat user memiliki akses ke lebih dari satu perusahaan di Odoo (`user.company_ids`).
+- **Validasi**: Wajib berupa integer positif. Nilai non-angka, desimal, atau $\le 0$ ditolak dengan **HTTP 400 Bad Request** (`"Invalid X-Company-Id header: must be a positive integer"`).
+- **Isolasi Keamanan**: Jika company ID yang dikirim tidak terdaftar di database atau tidak termasuk dalam hak akses pengguna (`user.company_ids`), request ditolak dengan **HTTP 403 Forbidden** (`"Forbidden: You do not have access to the requested company"`).
+- **Default**: Jika tidak disertakan, sistem secara otomatis menggunakan `user.company_id` atau perusahaan pertama pada `user.company_ids`.
 
 #### Sifat Header Idempotency (`X-Idempotency-Key`)
 Header `X-Idempotency-Key` bersifat **opsional namun sangat disarankan** (*recommended for safe mutations*) untuk endpoint mutasi data seperti faktur (`POST /api/v1/sfa/invoices`):
@@ -290,16 +300,24 @@ Jika header `X-Idempotency-Key` yang sama dikirim ulang:
 ```
 
 #### Respon Kesalahan Standar
+- **400 Bad Request (Header Perusahaan Tidak Valid)**:
+  `{"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}` *(divalidasi di test_33)*
 - **400 Bad Request (Angka Tidak Finite: NaN / Infinity / $\le$ 0)**:
   `{"status": "error", "message": "amount must be a finite number greater than zero"}`
 - **400 Bad Request (Validasi Input / Relasi Gagal)**:
   `{"status": "error", "message": "Sale order does not belong to the specified partner"}` atau `{"status": "error", "message": "Malformed JSON in request body"}`
 - **401 Unauthorized (Token Absen atau Tidak Valid)**:
   `{"status": "error", "message": "Unauthorized: Invalid or inactive API key"}`
+- **403 Forbidden (Bukan Anggota Grup SFA)**:
+  `{"status": "error", "message": "Forbidden: User does not have SFA API access"}` *(divalidasi di test_36)*
+- **403 Forbidden (Pelanggaran Hak Akses Perusahaan)**:
+  `{"status": "error", "message": "Forbidden: You do not have access to the requested company"}` *(divalidasi di test_33)*
 - **403 Forbidden (Pelanggaran Hak Akses RBAC)**:
   `{"status": "error", "message": "Forbidden: Insufficient permissions to create or post invoices"}`
 - **404 Not Found (Resource / Outlet Tidak Ditemukan atau Non-Aktif/Arsip)**:
   `{"status": "error", "message": "Outlet not found or archived"}` *(divalidasi di test_08 & test_28)*
+- **409 Conflict (Parameter Request Idempotency Tidak Cocok)**:
+  `{"status": "error", "message": "Idempotency key already used with different request parameters"}` *(divalidasi di test_35)*
 - **409 Conflict (Tabrakan Kunci Idempotensi Lintas Perusahaan / Database Constraint Violation)**:
   `{"status": "error", "message": "Idempotency key collision or database constraint violated"}` *(divalidasi di test_26)*
 - **429 Too Many Requests (Rate Guard Terlampaui)**:
@@ -376,7 +394,7 @@ Jika ingin mengintegrasikan sistem backend tanpa bergantung pada profil pengguna
 
 ## 🧪 Panduan Menjalankan Automated Test Suite
 
-Modul ini dilengkapi dengan **32 integration test suite** yang berjalan otomatis pada framework Odoo `HttpCase` ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
+Modul ini dilengkapi dengan **38 integration test suite** yang berjalan otomatis pada framework Odoo `HttpCase` ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
 
 ### 1. Perintah Menjalankan Seluruh Test
 Jalankan perintah berikut di terminal:
@@ -423,6 +441,12 @@ docker compose exec web /entrypoint.sh odoo -d odoo --http-port=8070 --test-tags
 30. `test_30`: **Pencegahan Driver Name Spoofing**: Memverifikasi penguncian Record Rule pada relasi kunci asing `driver_id = user.id` (`Many2one('res.users')`); pengiriman dengan teks `driver_name` tanpa `driver_id` tidak dapat diklaim pengemudi, dan pengubahan nama profil pengguna tidak dapat membobol data tugas pengemudi lain.
 31. `test_31`: **Verifikasi Flag noupdate Aturan Keamanan**: Memverifikasi seluruh `ir.rule` modul berstatus `noupdate=False` agar pembaruan modul (`-u`) selalu memperbarui aturan keamanan di database Odoo, sementara akun integrasi sistem tetap terlindungi (`noupdate=True`).
 32. `test_32`: **Pembuatan Faktur via Sales Order & Rekonsiliasi Otomatis**: Memverifikasi pembuatan faktur penjualan via endpoint API menggunakan parameter opsional `sale_order_id` (termasuk validasi ketat tipe boolean, non-angka, ID tidak ditemukan, dan kaitan partner), pembuatan faktur otomatis via `sale_order._create_invoices()`, auto-post faktur dengan penyimpanan `sfa_idempotency_key`, serta otomatisasi pembaruan status `delivered_vs_invoiced_status` pada `stock.picking` menjadi `fully_reconciled`.
+33. `test_33`: **Validasi Ketat Header X-Company-Id**: Memverifikasi validasi format header `X-Company-Id` pada `_get_user_env()`; format tidak valid (`"abc"`, `""`, `"-1"`, `"1.5"`, boolean) ditolak dengan HTTP 400 (`"Invalid X-Company-Id header: must be a positive integer"`), company ID tidak terdaftar atau di luar `user.company_ids` ditolak dengan HTTP 403 (`"Forbidden: You do not have access to the requested company"`), dan company ID valid milik pengguna diproses sukses (HTTP 200).
+34. `test_34`: **Faktur Multi-Company via Sales Order & Shared Partner**: Memverifikasi pembuatan faktur berbasis `sale_order_id` pada lingkungan multi-perusahaan; pelanggan bersama (*shared partner*, `company_id=False`) dengan Sales Order milik Perusahaan B berhasil difakturkan dengan `company_id` dan jurnal Perusahaan B (HTTP 201), pengguna tanpa akses ke company milik SO ditolak dengan HTTP 403, dan SO yang menghasilkan split multiple invoices ditolak dengan HTTP 400.
+35. `test_35`: **Idempotency Payload Mismatch & Masking AccessError**: Memverifikasi penggunaan ulang `X-Idempotency-Key` dengan parameter request berbeda (`amount` atau `partner_id` berbeda) ditolak dengan HTTP 409 Conflict (`"Idempotency key already used with different request parameters"`), sedangkan payload identik mengembalikan HTTP 200 replay; serta memverifikasi penyamaran (*masking*) respons HTTP 403 agar tidak membocorkan detail teknis ORM internal (`res.partner`, `sale.order`, `account.move`, `record rules`).
+36. `test_36`: **Penolakan Kredensial Pengguna Non-SFA (HTTP 403)**: Memverifikasi otorisasi grup SFA pada `_authenticate_request()`; pengguna internal standar (hanya anggota `base.group_user`, bukan anggota grup SFA maupun `base.group_system`) dengan Native API Key valid ditolak dengan HTTP 403 (`"Forbidden: User does not have SFA API access"`) pada seluruh endpoint SFA tanpa membocorkan nama grup/modul internal, sedangkan driver dan administrator tetap lolos autentikasi (HTTP 200).
+37. `test_37`: **Fallback Kunci Sistem ke Pengguna Layanan (Service User)**: Memverifikasi mekanisme fallback autentikasi system integration key saat konfigurasi `sfa_api_user_id` kosong/False; request otomatis dialihkan ke technical service user (`ibns_smart_ops.user_sfa_api_service`) secara aman dengan atribusi `"authenticated_user": "SFA API System Service"` (HTTP 200), serta penolakan bersih dengan HTTP 401 saat user service dinonaktifkan (`active=False`).
+38. `test_38`: **Kalkulasi Haversine Titik Antipodal Bebas Domain Error**: Memverifikasi koreksi batas domain trigonometri formula Haversine (clamping `a = min(1.0, max(0.0, a))`) saat memproses pasangan koordinat GPS antipodal ekstrem (misal `12.345678, 98.765432` vs `-12.345678, -81.234568`) tanpa memicu `ValueError: math domain error`, menjamin endpoint check-in mengembalikan HTTP 200 dengan perhitungan jarak antipodal 20.015.086,8 meter.
 
 ---
 
@@ -456,7 +480,7 @@ addons/ibns_smart_ops/
 │   └── ir.model.access.csv      # Hak akses ACL per grup (tanpa izin unlink bebas)
 ├── tests/
 │   ├── __init__.py
-│   └── test_sfa_api.py          # 32 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   └── test_sfa_api.py          # 38 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
 └── views/
     ├── account_move_views.xml   # Pewarisan form view account.move untuk menampilkan field sfa_idempotency_key di Info Akuntansi
     ├── delivery_route_views.xml # Form & list inherit stock.picking: Tab TMS & badge Delivered vs Invoiced

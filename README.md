@@ -14,7 +14,7 @@
 
 [![Odoo 18 Backend Demo - ibns_smart_ops](https://img.youtube.com/vi/3zt5PyM0UMo/hqdefault.jpg)](https://youtu.be/3zt5PyM0UMo)
 
-> ▶️ **[Watch Technical Demo Video (35s)](https://youtu.be/3zt5PyM0UMo)** — *Execution of automated HttpCase integration tests (expanded to 38 test suites, `0 failed`), embedded OpenStreetMap visualization, Haversine geofencing audit, and automated invoice creation (`account.move`).*
+> ▶️ **[Watch Technical Demo Video (35s)](https://youtu.be/3zt5PyM0UMo)** — *Execution of automated HttpCase integration tests (expanded to 42 test suites, `0 failed`), embedded OpenStreetMap visualization, Haversine geofencing audit, and automated invoice creation (`account.move`).*
 
 ---
 
@@ -74,9 +74,9 @@ All controller endpoints are decorated with `save_session=False`, ensuring Odoo 
 | ![Tampilan Peta Outlet & Validasi Geofencing SFA](docs/screenshots/01-odoo-sfa-location.png) | ![Verifikasi REST API JSON & Geofencing Response](docs/screenshots/02-api-json-verification.png) |
 | *Embedded OpenStreetMap iframe with GPS coordinates, geofence radius, and Google Maps integration* | *SFA REST API execution test, geofence verified JSON response, and authenticated user attribution* |
 
-### 2. Automated Test Suite Execution (38 Tests Pass)
-![Hasil Eksekusi 38 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
-*Execution of all 38 integration test suites (HttpCase) in Odoo 18: 0 failed, 0 errors (100% passing, expanded from 32 to 38 test suites).*
+### 2. Automated Test Suite Execution (42 Tests Pass)
+![Hasil Eksekusi 42 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
+*Execution of all 42 integration test suites (HttpCase) in Odoo 18: 0 failed, 0 errors (100% passing, expanded from 32 to 42 test suites).*
 
 ---
 
@@ -394,7 +394,7 @@ For headless backend-to-backend integrations without interactive user accounts:
 
 ## 🧪 Automated Test Suite Execution Guide
 
-This module is accompanied by a **38 integration test suite** executed automatically via Odoo's `HttpCase` test runner ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
+This module is accompanied by a **42 integration test suite** executed automatically via Odoo's `HttpCase` test runner ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
 
 ### 1. Run Complete Test Suite
 Execute the following command in your terminal:
@@ -447,6 +447,10 @@ docker compose exec web /entrypoint.sh odoo -d odoo --http-port=8070 --test-tags
 36. `test_36`: **Non-SFA User Rejection (HTTP 403)**: Verifies SFA group authorization in `_authenticate_request()`; standard internal users (belonging only to `base.group_user`, without SFA groups or `base.group_system`) possessing valid Native API Keys are rejected with HTTP 403 (`"Forbidden: User does not have SFA API access"`) across all SFA endpoints without leaking internal group/module names, while drivers and administrators authenticate successfully (HTTP 200).
 37. `test_37`: **System Key Fallback to Dedicated Service User**: Verifies system integration key fallback authentication when `sfa_api_user_id` configuration is empty/False; requests automatically transition safely to the technical service user (`ibns_smart_ops.user_sfa_api_service`) with attribution `"authenticated_user": "SFA API System Service"` (HTTP 200), and are cleanly rejected with HTTP 401 when the service user is deactivated (`active=False`).
 38. `test_38`: **Haversine Antipodal Coordinates & Domain Error Prevention**: Verifies trigonometric clamping (`a = min(1.0, max(0.0, a))`) in Haversine distance calculations when processing extreme antipodal GPS coordinates (e.g., `12.345678, 98.765432` vs `-12.345678, -81.234568`) without raising `ValueError: math domain error`, ensuring check-in endpoints return HTTP 200 with an exact calculated antipodal distance of 20,015,086.8 meters.
+39. `test_39`: **Explicit `X-Company-Id` Mismatch Rejection (HTTP 400/403)**: Verifies strict multi-company boundary enforcement in `sync_visit_data` and `create_invoice`; sending an explicit `X-Company-Id` that conflicts with `partner.company_id` or `sale_order.company_id` is rejected with HTTP 400 (or HTTP 403 if outside `user.company_ids`) without silently reassigning `target_company`.
+40. `test_40`: **Strict `get_outlets` Multi-Company Isolation**: Verifies `GET /api/v1/sfa/outlets` filters records strictly to `[False, user_env.company.id]`, preventing cross-company outlet mixing across `user.company_ids` both with and without `X-Company-Id`.
+41. `test_41`: **Case-Insensitive Bearer Token Authentication (RFC 6750)**: Verifies `_authenticate_request()` accepts lowercase and mixed-case `Authorization: bearer <token>` prefixes (HTTP 200) while rejecting empty bearer headers (HTTP 401).
+42. `test_42`: **Reverse-Proxy Aware & Per-IP Rate Limiter Isolation**: Verifies `_get_client_ip()` isolates 60 req/min quotas per client IP via `CF-Connecting-IP` and the first hop of `X-Forwarded-For` when `proxy_mode` is enabled, enforces `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers on both HTTP 200 and HTTP 429 responses, and falls back to `remote_addr` when `proxy_mode` is disabled to prevent header spoofing.
 
 ---
 
@@ -480,7 +484,7 @@ addons/ibns_smart_ops/
 │   └── ir.model.access.csv      # ACL model access per group (no unrestricted unlink)
 ├── tests/
 │   ├── __init__.py
-│   └── test_sfa_api.py          # 38 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   └── test_sfa_api.py          # 42 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
 └── views/
     ├── account_move_views.xml   # Inherited account.move form view displaying sfa_idempotency_key in Accounting Info
     ├── delivery_route_views.xml # Form & list inherit stock.picking: TMS tab & Delivered vs Invoiced badge

@@ -3,9 +3,11 @@ import json
 import time
 import uuid
 import psycopg2
+from unittest.mock import patch
 from odoo.exceptions import AccessError, ValidationError
 from odoo.tests import HttpCase, tagged
-from odoo.tools import mute_logger
+from odoo.tools import config as odoo_config, mute_logger
+from odoo.addons.ibns_smart_ops.controllers import sfa_api as sfa_api_module
 from odoo.addons.ibns_smart_ops.controllers.sfa_api import _rate_limit_records, _calculate_haversine_distance
 
 
@@ -94,6 +96,10 @@ class TestSfaApi(HttpCase):
                 'type': 'sale',
                 'code': 'TSALE',
             })
+
+    def setUp(self):
+        super().setUp()
+        _rate_limit_records.clear()
 
     # =========================================================================
     # 1. PENGUJIAN AUTENTIKASI: TOKEN ABSEN & TIDAK VALID
@@ -743,9 +749,11 @@ class TestSfaApi(HttpCase):
         self.assertIn('noreply@ibns.local', latest_msg.email_from)
 
     def test_16_rate_guard_memory_leak_cleanup(self):
-        """Memverifikasi pembersihan in-memory Rate Guard:
-        Timestamp yang sudah kedaluwarsa (> 60 detik) otomatis dibersihkan setiap pengecekan
-        sehingga tidak terjadi kebocoran memori (memory leak)."""
+        """Memverifikasi pembersihan in-memory Rate Guard yang minim lock contention:
+        1. Pada request normal (< interval 60 detik), hanya timestamp milik client_ip saat ini
+           yang difilter tanpa mengiterasi key IP lain di _rate_limit_records.
+        2. Saat interval pembersihan global (>= 60 detik) tercapai, seluruh timestamp kedaluwarsa
+           (> 60 detik) di semua key dibersihkan otomatis untuk mencegah memory leak."""
         stale_ident = "192.168.99.99"
         now = time.time()
         # Simulasikan timestamp kedaluwarsa 90 detik yang lalu
@@ -755,20 +763,31 @@ class TestSfaApi(HttpCase):
         active_ident = "192.168.99.100"
         _rate_limit_records[active_ident] = [now - 120.0, now - 10.0]
 
-        # Panggil pembersihan melalui request HTTP normal
         headers = {'X-IBNS-KEY': self.valid_token}
-        self.url_open(self.endpoint, headers=headers)
+        try:
+            # 1. Request normal sebelum interval pembersihan global -> key milik IP lain tidak disentuh
+            sfa_api_module._rate_limit_last_cleanup = now
+            res_normal = self.url_open(self.endpoint, headers=headers)
+            self.assertEqual(res_normal.status_code, 200)
+            self.assertIn(stale_ident, _rate_limit_records, "Key IP lain tidak boleh diiterasi sebelum interval cleanup global")
+            self.assertEqual(len(_rate_limit_records[active_ident]), 2)
 
-        # stale_ident harus sudah dihapus sepenuhnya dari dictionary
-        self.assertNotIn(stale_ident, _rate_limit_records, "Identifier kadaluarsa harus dibersihkan dari memori")
+            # 2. Simulasikan interval pembersihan global (>= 60 detik) telah terlewati
+            sfa_api_module._rate_limit_last_cleanup = now - 61.0
+            res_cleanup = self.url_open(self.endpoint, headers=headers)
+            self.assertEqual(res_cleanup.status_code, 200)
 
-        # active_ident hanya boleh menyisakan timestamp yang masih valid
-        self.assertIn(active_ident, _rate_limit_records)
-        self.assertEqual(len(_rate_limit_records[active_ident]), 1)
-        self.assertAlmostEqual(_rate_limit_records[active_ident][0], now - 10.0, delta=5.0)
+            # stale_ident harus sudah dihapus sepenuhnya dari dictionary
+            self.assertNotIn(stale_ident, _rate_limit_records, "Identifier kadaluarsa harus dibersihkan dari memori")
 
-        # Bersihkan mock data
-        _rate_limit_records.pop(active_ident, None)
+            # active_ident hanya boleh menyisakan timestamp yang masih valid
+            self.assertIn(active_ident, _rate_limit_records)
+            self.assertEqual(len(_rate_limit_records[active_ident]), 1)
+            self.assertAlmostEqual(_rate_limit_records[active_ident][0], now - 10.0, delta=5.0)
+        finally:
+            # Bersihkan mock data
+            _rate_limit_records.pop(stale_ident, None)
+            _rate_limit_records.pop(active_ident, None)
 
     def test_17_invoice_idempotency_sql_constraint(self):
         """Memverifikasi bahwa database PostgreSQL menolak duplikasi sfa_idempotency_key
@@ -967,11 +986,18 @@ class TestSfaApi(HttpCase):
             'Content-Type': 'application/json',
         }
 
-        # 1. GET /api/v1/sfa/outlets harus menyertakan partner_b
-        res_outlets = self.url_open('/api/v1/sfa/outlets', headers=headers)
+        # 1. GET /api/v1/sfa/outlets: tanpa X-Company-Id tidak boleh membocorkan partner_b;
+        # dengan X-Company-Id = company_b.id harus menyertakan partner_b
+        res_outlets_default = self.url_open('/api/v1/sfa/outlets', headers=headers)
+        self.assertEqual(res_outlets_default.status_code, 200)
+        outlet_ids_default = [o['id'] for o in res_outlets_default.json().get('outlets', [])]
+        self.assertNotIn(partner_b.id, outlet_ids_default, "Partner milik Cabang B tidak boleh tercampur pada company default")
+
+        headers_company_b = dict(headers, **{'X-Company-Id': str(company_b.id)})
+        res_outlets = self.url_open('/api/v1/sfa/outlets', headers=headers_company_b)
         self.assertEqual(res_outlets.status_code, 200)
         outlet_ids = [o['id'] for o in res_outlets.json().get('outlets', [])]
-        self.assertIn(partner_b.id, outlet_ids, "Partner milik Cabang B harus terbaca dalam daftar outlet")
+        self.assertIn(partner_b.id, outlet_ids, "Partner milik Cabang B harus terbaca saat X-Company-Id diarahkan ke Cabang B")
 
         # 2. POST /api/v1/sfa/sync-visit harus berhasil mencatat check-in pada partner_b tanpa AccessError
         payload_visit = {
@@ -2095,6 +2121,351 @@ class TestSfaApi(HttpCase):
         self.assertTrue(geofence, "Objek geofence harus ada pada payload respons")
         self.assertIs(geofence.get('verified'), False, "Check-in jarak antipodal harus verified = False")
         self.assertEqual(geofence.get('distance_meters'), 20015086.8, "Jarak geofence harus tepat 20015086.8 meter")
+
+    def test_39_explicit_x_company_id_mismatch_rejection(self):
+        """Memverifikasi isolasi ketat multi-company saat header X-Company-Id dikirim secara eksplisit:
+        1. sync_visit_data menolak HTTP 400 saat X-Company-Id (Company A) bentrok dengan partner.company_id (Company B),
+           dan HTTP 403 saat partner berada di perusahaan tanpa akses user (Company C).
+        2. create_invoice menolak HTTP 400 saat X-Company-Id bentrok dengan partner.company_id atau sale_order.company_id,
+           dan HTTP 403 saat di luar akses user.
+        3. Permintaan tetap sukses apabila X-Company-Id cocok dengan perusahaan record."""
+        _rate_limit_records.clear()
+        try:
+            company_a = self.env.company
+            currency_id = self.env.ref('base.IDR').id if self.env.ref('base.IDR', raise_if_not_found=False) else company_a.currency_id.id
+
+            company_b = self.env['res.company'].create({
+                'name': 'IBNS Strict Multi-Company B',
+                'currency_id': currency_id,
+            })
+            income_acc_b = self.env['account.account'].create({
+                'name': 'Pendapatan Strict B',
+                'code': f'491{uuid.uuid4().hex[:4]}',
+                'account_type': 'income',
+                'company_ids': [(6, 0, [company_b.id])],
+            })
+            receivable_acc_b = self.env['account.account'].create({
+                'name': 'Piutang Strict B',
+                'code': f'113{uuid.uuid4().hex[:4]}',
+                'account_type': 'asset_receivable',
+                'company_ids': [(6, 0, [company_b.id])],
+                'reconcile': True,
+            })
+            self.env['account.journal'].create({
+                'name': 'Penjualan Strict B',
+                'type': 'sale',
+                'code': f'SB{uuid.uuid4().hex[:2]}',
+                'company_id': company_b.id,
+                'default_account_id': income_acc_b.id,
+            })
+
+            company_c = self.env['res.company'].create({
+                'name': 'IBNS Strict Multi-Company C Unauthorized',
+                'currency_id': currency_id,
+            })
+            receivable_acc_c = self.env['account.account'].create({
+                'name': 'Piutang Strict C',
+                'code': f'114{uuid.uuid4().hex[:4]}',
+                'account_type': 'asset_receivable',
+                'company_ids': [(6, 0, [company_c.id])],
+                'reconcile': True,
+            })
+
+            # Berikan akses ke Company B saja (bukan Company C)
+            self.sfa_manager.write({'company_ids': [(4, company_b.id)]})
+
+            partner_b = self.env['res.partner'].create({
+                'name': 'Outlet Eksklusif Strict B',
+                'customer_rank': 1,
+                'company_id': company_b.id,
+                'property_account_receivable_id': receivable_acc_b.id,
+            })
+            partner_c = self.env['res.partner'].create({
+                'name': 'Outlet Eksklusif Strict C',
+                'customer_rank': 1,
+                'company_id': company_c.id,
+                'property_account_receivable_id': receivable_acc_c.id,
+            })
+            shared_partner = self.env['res.partner'].create({
+                'name': 'Outlet Shared Strict',
+                'customer_rank': 1,
+                'company_id': False,
+                'property_account_receivable_id': receivable_acc_b.id,
+            })
+
+            product = self.env['product.product'].create({
+                'name': 'Produk Strict Isolation',
+                'type': 'consu',
+                'list_price': 100000.0,
+                'taxes_id': False,
+            })
+            so_b = self.env['sale.order'].with_company(company_b).create({
+                'partner_id': shared_partner.id,
+                'company_id': company_b.id,
+                'order_line': [(0, 0, {
+                    'product_id': product.id,
+                    'product_uom_qty': 2.0,
+                    'price_unit': 100000.0,
+                    'tax_id': False,
+                })],
+            })
+            so_b.action_confirm()
+
+            so_c = self.env['sale.order'].sudo().with_company(company_c).create({
+                'partner_id': shared_partner.id,
+                'company_id': company_c.id,
+                'order_line': [(0, 0, {
+                    'product_id': product.id,
+                    'product_uom_qty': 1.0,
+                    'price_unit': 100000.0,
+                    'tax_id': False,
+                })],
+            })
+            so_c.sudo().action_confirm()
+
+            headers_comp_a = {
+                'X-IBNS-KEY': self.valid_token,
+                'Content-Type': 'application/json',
+                'X-Company-Id': str(company_a.id),
+            }
+            headers_comp_b = {
+                'X-IBNS-KEY': self.valid_token,
+                'Content-Type': 'application/json',
+                'X-Company-Id': str(company_b.id),
+            }
+
+            # 1. sync-visit: X-Company-Id Company A vs partner_b (Company B) -> HTTP 400 (tidak dialihkan diam-diam)
+            init_msg_count = len(partner_b.message_ids)
+            res_visit_mismatch = self.url_open(
+                '/api/v1/sfa/sync-visit',
+                data=json.dumps({'outlet_id': partner_b.id, 'notes': 'Mismatch check-in'}),
+                headers=headers_comp_a,
+            )
+            self.assertEqual(res_visit_mismatch.status_code, 400)
+            self.assertIn('company mismatch', res_visit_mismatch.json().get('message', '').lower())
+            self.assertEqual(len(partner_b.message_ids), init_msg_count)
+
+            # 2. sync-visit: partner_c di luar akses user -> HTTP 403
+            res_visit_forbidden = self.url_open(
+                '/api/v1/sfa/sync-visit',
+                data=json.dumps({'outlet_id': partner_c.id, 'notes': 'Unauthorized check-in'}),
+                headers=headers_comp_a,
+            )
+            self.assertEqual(res_visit_forbidden.status_code, 403)
+
+            # 3. sync-visit: X-Company-Id Company B cocok dengan partner_b -> HTTP 200
+            res_visit_ok = self.url_open(
+                '/api/v1/sfa/sync-visit',
+                data=json.dumps({'outlet_id': partner_b.id, 'notes': 'Matched company check-in'}),
+                headers=headers_comp_b,
+            )
+            self.assertEqual(res_visit_ok.status_code, 200)
+
+            # 4. create_invoice: X-Company-Id Company A vs partner_b (Company B) -> HTTP 400
+            res_inv_partner_mismatch = self.url_open(
+                '/api/v1/sfa/invoices',
+                data=json.dumps({'partner_id': partner_b.id, 'amount': 200000.0}),
+                headers=headers_comp_a,
+            )
+            self.assertEqual(res_inv_partner_mismatch.status_code, 400)
+            self.assertIn('company mismatch', res_inv_partner_mismatch.json().get('message', '').lower())
+            self.assertEqual(
+                self.env['account.move'].search_count([('partner_id', '=', partner_b.id)]),
+                0,
+                "Tidak boleh ada faktur yang terbuat saat X-Company-Id bentrok dengan partner.company_id",
+            )
+
+            # 5. create_invoice: X-Company-Id Company A vs so_b (Company B) pada shared partner -> HTTP 400
+            res_inv_so_mismatch = self.url_open(
+                '/api/v1/sfa/invoices',
+                data=json.dumps({'partner_id': shared_partner.id, 'sale_order_id': so_b.id}),
+                headers=headers_comp_a,
+            )
+            self.assertEqual(res_inv_so_mismatch.status_code, 400)
+            self.assertIn('company mismatch', res_inv_so_mismatch.json().get('message', '').lower())
+            self.assertFalse(so_b.invoice_ids, "SO tidak boleh terfaktur saat X-Company-Id bentrok")
+
+            # 6. create_invoice: so_c di luar akses user -> HTTP 403
+            res_inv_so_forbidden = self.url_open(
+                '/api/v1/sfa/invoices',
+                data=json.dumps({'partner_id': shared_partner.id, 'sale_order_id': so_c.id}),
+                headers=headers_comp_a,
+            )
+            self.assertEqual(res_inv_so_forbidden.status_code, 403)
+
+            # 7. create_invoice: X-Company-Id Company B cocok dengan so_b -> HTTP 201
+            res_inv_so_ok = self.url_open(
+                '/api/v1/sfa/invoices',
+                data=json.dumps({'partner_id': shared_partner.id, 'sale_order_id': so_b.id}),
+                headers=headers_comp_b,
+            )
+            self.assertEqual(res_inv_so_ok.status_code, 201)
+            created_inv = self.env['account.move'].browse(res_inv_so_ok.json().get('invoice_id'))
+            self.assertEqual(created_inv.company_id.id, company_b.id)
+        finally:
+            _rate_limit_records.clear()
+
+    def test_40_get_outlets_strict_multi_company_isolation(self):
+        """Memverifikasi isolasi data outlet antar-perusahaan pada GET /api/v1/sfa/outlets:
+        1. Tanpa X-Company-Id (default company user = Company A): hanya menampilkan outlet Company A dan shared (False).
+        2. Dengan X-Company-Id = Company B: hanya menampilkan outlet Company B dan shared (False), tanpa outlet Company A.
+        3. Outlet milik perusahaan tanpa akses user (Company C) tidak pernah muncul, dan X-Company-Id Company C ditolak 403."""
+        _rate_limit_records.clear()
+        try:
+            company_a = self.env.company
+            company_b = self.env['res.company'].create({
+                'name': 'Outlet Isolation Company B',
+                'currency_id': company_a.currency_id.id,
+            })
+            company_c = self.env['res.company'].create({
+                'name': 'Outlet Isolation Company C',
+                'currency_id': company_a.currency_id.id,
+            })
+            self.sfa_manager.write({'company_ids': [(4, company_b.id)]})
+
+            outlet_a = self.env['res.partner'].create({
+                'name': 'Outlet Khusus A',
+                'customer_rank': 1,
+                'company_id': company_a.id,
+            })
+            outlet_b = self.env['res.partner'].create({
+                'name': 'Outlet Khusus B',
+                'customer_rank': 1,
+                'company_id': company_b.id,
+            })
+            outlet_shared = self.env['res.partner'].create({
+                'name': 'Outlet Shared Nasional',
+                'customer_rank': 1,
+                'company_id': False,
+            })
+            outlet_c = self.env['res.partner'].create({
+                'name': 'Outlet Rahasia C',
+                'customer_rank': 1,
+                'company_id': company_c.id,
+            })
+
+            # 1. Default (tanpa header X-Company-Id -> Company A)
+            res_default = self.url_open('/api/v1/sfa/outlets?limit=200', headers={'X-IBNS-KEY': self.valid_token})
+            self.assertEqual(res_default.status_code, 200)
+            ids_default = [o['id'] for o in res_default.json().get('outlets', [])]
+            self.assertIn(outlet_a.id, ids_default)
+            self.assertIn(outlet_shared.id, ids_default)
+            self.assertNotIn(outlet_b.id, ids_default)
+            self.assertNotIn(outlet_c.id, ids_default)
+
+            # 2. X-Company-Id = Company A
+            res_a = self.url_open('/api/v1/sfa/outlets?limit=200', headers={
+                'X-IBNS-KEY': self.valid_token,
+                'X-Company-Id': str(company_a.id),
+            })
+            self.assertEqual(res_a.status_code, 200)
+            ids_a = [o['id'] for o in res_a.json().get('outlets', [])]
+            self.assertIn(outlet_a.id, ids_a)
+            self.assertIn(outlet_shared.id, ids_a)
+            self.assertNotIn(outlet_b.id, ids_a)
+            self.assertNotIn(outlet_c.id, ids_a)
+
+            # 3. X-Company-Id = Company B
+            res_b = self.url_open('/api/v1/sfa/outlets?limit=200', headers={
+                'X-IBNS-KEY': self.valid_token,
+                'X-Company-Id': str(company_b.id),
+            })
+            self.assertEqual(res_b.status_code, 200)
+            ids_b = [o['id'] for o in res_b.json().get('outlets', [])]
+            self.assertIn(outlet_b.id, ids_b)
+            self.assertIn(outlet_shared.id, ids_b)
+            self.assertNotIn(outlet_a.id, ids_b)
+            self.assertNotIn(outlet_c.id, ids_b)
+
+            # 4. X-Company-Id = Company C (unauthorized) -> HTTP 403
+            res_c = self.url_open('/api/v1/sfa/outlets', headers={
+                'X-IBNS-KEY': self.valid_token,
+                'X-Company-Id': str(company_c.id),
+            })
+            self.assertEqual(res_c.status_code, 403)
+        finally:
+            _rate_limit_records.clear()
+
+    def test_41_case_insensitive_bearer_token_auth(self):
+        """Memverifikasi autentikasi RFC 6750 case-insensitive untuk skema Authorization Bearer."""
+        _rate_limit_records.clear()
+        try:
+            for scheme in ['bearer', 'BEARER', 'BeArEr']:
+                res = self.url_open(self.endpoint, headers={'Authorization': f'{scheme} {self.valid_token}'})
+                self.assertEqual(res.status_code, 200, f"Skema '{scheme}' harus lolos autentikasi (HTTP 200)")
+                self.assertEqual(res.json().get('status'), 'success')
+                self.assertEqual(res.json().get('authenticated_user'), self.sfa_manager.name)
+
+            # Bearer tanpa token harus ditolak HTTP 401
+            res_empty = self.url_open(self.endpoint, headers={'Authorization': 'bearer '})
+            self.assertEqual(res_empty.status_code, 401)
+            res_bare = self.url_open(self.endpoint, headers={'Authorization': 'bearer'})
+            self.assertEqual(res_bare.status_code, 401)
+        finally:
+            _rate_limit_records.clear()
+
+    def test_42_rate_limiter_per_client_ip_isolation_and_headers(self):
+        """Memverifikasi pemisahan kuota Rate Guard berdasarkan IP klien (reverse-proxy aware)
+        serta keberadaan header X-RateLimit-Limit dan X-RateLimit-Remaining pada respons 200 maupun 429."""
+        _rate_limit_records.clear()
+        try:
+            # 1. Dengan proxy_mode aktif: X-Forwarded-For dan CF-Connecting-IP memisahkan kuota antar IP klien
+            with patch.dict(odoo_config.options, {'proxy_mode': True}):
+                headers_ip_a = {
+                    'X-IBNS-KEY': self.valid_token,
+                    'X-Forwarded-For': '203.0.113.10, 10.0.0.1',
+                }
+                for i in range(60):
+                    res_a = self.url_open(self.endpoint, headers=headers_ip_a)
+                    self.assertEqual(res_a.status_code, 200)
+                    self.assertEqual(res_a.headers.get('X-RateLimit-Limit'), '60')
+                    self.assertEqual(res_a.headers.get('X-RateLimit-Remaining'), str(60 - (i + 1)))
+
+                # Request ke-61 dari IP A -> 429
+                res_a_429 = self.url_open(self.endpoint, headers=headers_ip_a)
+                self.assertEqual(res_a_429.status_code, 429)
+                self.assertEqual(res_a_429.headers.get('X-RateLimit-Limit'), '60')
+                self.assertEqual(res_a_429.headers.get('X-RateLimit-Remaining'), '0')
+
+                # IP B lewat proxy yang sama tetap memiliki kuota penuh (59 tersisa setelah request pertama)
+                headers_ip_b = {
+                    'X-IBNS-KEY': self.valid_token,
+                    'X-Forwarded-For': '198.51.100.20, 10.0.0.1',
+                }
+                res_b = self.url_open(self.endpoint, headers=headers_ip_b)
+                self.assertEqual(res_b.status_code, 200)
+                self.assertEqual(res_b.headers.get('X-RateLimit-Limit'), '60')
+                self.assertEqual(res_b.headers.get('X-RateLimit-Remaining'), '59')
+
+                # CF-Connecting-IP diprioritaskan di atas X-Forwarded-For yang sudah penuh
+                headers_cf_c = {
+                    'X-IBNS-KEY': self.valid_token,
+                    'CF-Connecting-IP': '192.0.2.55',
+                    'X-Forwarded-For': '203.0.113.10, 10.0.0.1',
+                }
+                res_cf = self.url_open(self.endpoint, headers=headers_cf_c)
+                self.assertEqual(res_cf.status_code, 200)
+                self.assertEqual(res_cf.headers.get('X-RateLimit-Limit'), '60')
+                self.assertEqual(res_cf.headers.get('X-RateLimit-Remaining'), '59')
+
+            # 2. Dengan proxy_mode nonaktif: header proxy palsu diabaikan dan fallback ke remote_addr
+            _rate_limit_records.clear()
+            with patch.dict(odoo_config.options, {'proxy_mode': False}):
+                res_spoof_1 = self.url_open(self.endpoint, headers={
+                    'X-IBNS-KEY': self.valid_token,
+                    'X-Forwarded-For': '198.51.100.91',
+                })
+                res_spoof_2 = self.url_open(self.endpoint, headers={
+                    'X-IBNS-KEY': self.valid_token,
+                    'CF-Connecting-IP': '198.51.100.92',
+                })
+                self.assertEqual(res_spoof_1.status_code, 200)
+                self.assertEqual(res_spoof_2.status_code, 200)
+                # Keduanya dihitung pada bucket remote_addr yang sama (sisa 59 lalu 58)
+                self.assertEqual(res_spoof_1.headers.get('X-RateLimit-Remaining'), '59')
+                self.assertEqual(res_spoof_2.headers.get('X-RateLimit-Remaining'), '58')
+        finally:
+            _rate_limit_records.clear()
 
 
 

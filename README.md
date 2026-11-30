@@ -18,8 +18,8 @@
 
 ---
 
-> **TMS & Sales Force Automation (SFA) REST API Backend Module for Odoo 18 Community.**  
-> Built to streamline logistics distribution workflows, embed OpenStreetMap geospatial visualization, enforce Haversine geofence verification, audit delivery vs. billing reconciliation, and deliver stateless REST endpoints secured by Rate Guard and Role-Based Access Control (RBAC).
+> **TMS, Sales Force Automation (SFA) & Automated Vendor Bill REST API Backend Module for Odoo 18 Community.**  
+> Built to streamline logistics distribution workflows, embed OpenStreetMap geospatial visualization, enforce Haversine geofence verification, audit delivery vs. billing reconciliation, integrate with the **[odoo_reconcile](https://github.com/ibns22-web/odoo_reconcile)** human-in-the-loop supplier invoice CLI, and deliver stateless REST endpoints secured by Rate Guard and Role-Based Access Control (RBAC).
 
 ---
 
@@ -327,20 +327,184 @@ If an identical `X-Idempotency-Key` is replayed:
 
 ---
 
+## 🤝 Vendor Bill REST API & Automated Reconciliation Integration
+
+In addition to field logistics and SFA workflows, `ibns_smart_ops` serves as the Odoo 18 ERP backend for the **[odoo_reconcile](https://github.com/ibns22-web/odoo_reconcile)** automated CLI reconciliation client, enabling safe **human-in-the-loop** supplier invoice processing via [vendor_bill_api.py](addons/ibns_smart_ops/controllers/vendor_bill_api.py).
+
+### Human-in-the-Loop Architecture
+
+```
+┌─────────────────────────────────────┐
+│   odoo_reconcile (CLI Client)       │  Extracts & reconciles supplier invoices
+└──────────────┬──────────────────────┘
+               │ HTTPS + Authorization: Bearer <YOUR_SFA_API_KEY>
+               ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  VendorBillApiController (inherits SfaApiController)                    │
+│  • Rate Guard (60 req/min + X-RateLimit-* headers)                      │
+│  • Token Auth & RBAC (request.env(user=user), no .sudo() writes)        │
+│  • Strict JSON Schema & Finite Number Validation                        │
+│  • Explicit user_env.cr.rollback() on any exception                     │
+└──────┬───────────────────────────────────────────────────┬──────────────┘
+       │ POST /api/v1/vendor-bills/draft                   │ POST | PATCH /api/v1/vendor-bills/<id>/status
+       ▼                                                   ▼
+┌─────────────────────────────────────┐   ┌───────────────────────────────┐
+│ account.move (move_type='in_invoice')│   │ Chatter & Finance Escalation  │
+│ • Created in DRAFT state only       │   │ • [NEED_HUMAN_APPROVAL] note  │
+│ • No automatic action_post()        │   │ • mail.mail_activity_data_todo│
+│ • Audit note posted to chatter      │   │   assigned to review user     │
+└─────────────────────────────────────┘   └───────────────────────────────┘
+```
+
+1. **Draft-First Accounting Safety**: Supplier bills extracted by `odoo_reconcile` are always created in **Draft** state (`state='draft'`, without calling `action_post()`), ensuring no unverified payables enter the general ledger before finance review.
+2. **Discrepancy Escalation**: When `odoo_reconcile` detects totals, line items, or PO mismatches, it flags the draft bill via the status endpoint, posting a `[NEED_HUMAN_APPROVAL]` warning to the chatter and scheduling a To-Do activity (`mail.mail_activity_data_todo`) for the finance team.
+
+---
+
+### 4. POST `/api/v1/vendor-bills/draft`
+
+Creates a Vendor Bill (`account.move`, `move_type='in_invoice'`) in **Draft** status without auto-posting (`action_post` is intentionally omitted), and automatically posts an audit note (`message_post`) to the record chatter.
+
+#### Headers
+- `Authorization: Bearer <YOUR_SFA_API_KEY>` *(required; also accepts `X-IBNS-KEY` or per-user Odoo Native API Keys)*
+- `Content-Type: application/json` *(required)*
+- `Idempotency-Key: <UNIQUE_UUID>` or `X-Idempotency-Key: <UNIQUE_UUID>` *(optional; also accepted via `idempotency_key` in the JSON body)*
+- `X-Company-Id: <COMPANY_ID>` *(optional; multi-company context selector)*
+
+#### Request Payload Specification (JSON Body)
+- `vendor_name` *(string, required; alias `supplier`)*: Supplier name. Matched case-insensitively (`ilike`) on `res.partner` within `[False, user_env.company.id]`; if not found, a supplier partner (`supplier_rank=1`) is created automatically.
+- `invoice_number` *(string, optional)*: Supplier invoice reference stored in `account.move.ref`.
+- `invoice_date` *(string `YYYY-MM-DD`, optional)*: Bill date validated via `fields.Date.from_string()`. Defaults to today's context date if omitted.
+- `due_date` *(string `YYYY-MM-DD`, optional)*: Payment due date (`invoice_date_due`) validated via `fields.Date.from_string()`.
+- `items` *(array of objects, optional; alias `lines`)*: Invoice line items:
+  - `description` *(string, optional; alias `name`, default `"Item Supplier"`)*
+  - `quantity` *(number, optional; default `1.0`, must be finite, booleans rejected)*
+  - `unit_price` *(number, optional; alias `price_unit`, default `0.0`, must be finite, booleans rejected)*
+
+#### Example Request (cURL)
+```bash
+curl -X POST "http://localhost:8069/api/v1/vendor-bills/draft" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer <YOUR_SFA_API_KEY>" \
+     -H "Idempotency-Key: reconcile_bill_2026_0081" \
+     -d '{
+       "vendor_name": "PT Sumber Logistik Nusantara",
+       "invoice_number": "INV-SUP-2026-0081",
+       "invoice_date": "2026-11-30",
+       "due_date": "2026-12-30",
+       "items": [
+         {
+           "description": "Fleet Maintenance & Spare Parts",
+           "quantity": 2,
+           "unit_price": 750000.0
+         }
+       ]
+     }'
+```
+
+#### Success Response (`201 Created`)
+```json
+{
+  "status": "success",
+  "vendor_bill_id": 101,
+  "bill_name": "/",
+  "amount_total": 1500000.0,
+  "state": "draft",
+  "idempotent_replay": false
+}
+```
+
+#### Idempotent Replay Response (`200 OK`)
+When an identical `Idempotency-Key` / `X-Idempotency-Key` is retried for the same `in_invoice` and company:
+```json
+{
+  "status": "success",
+  "vendor_bill_id": 101,
+  "bill_name": "/",
+  "amount_total": 1500000.0,
+  "state": "draft",
+  "idempotent_replay": true
+}
+```
+
+---
+
+### 5. POST / PATCH `/api/v1/vendor-bills/<int:bill_id>/status`
+
+Escalates an existing Draft Vendor Bill for manual finance review by posting a highlighted `[NEED_HUMAN_APPROVAL]` audit note in the chatter (`message_post`) and scheduling a follow-up activity (`mail.mail_activity_data_todo`) assigned to the authenticating user.
+
+#### Headers
+- `Authorization: Bearer <YOUR_SFA_API_KEY>` *(required; also accepts `X-IBNS-KEY`)*
+- `Content-Type: application/json` *(required)*
+
+#### Request Payload Specification (JSON Body)
+- `reason` *(string, optional)*: Discrepancy explanation displayed in the chatter and To-Do activity note (HTML-escaped via `markupsafe.escape()`). Defaults to `"Selisih data terdeteksi oleh AI Reconciler"` if omitted or blank.
+
+#### Example Request (cURL)
+```bash
+curl -X PATCH "http://localhost:8069/api/v1/vendor-bills/101/status" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer <YOUR_SFA_API_KEY>" \
+     -d '{
+       "reason": "Total mismatch between OCR supplier PDF (1,550,000) and Purchase Order (1,500,000)."
+     }'
+```
+
+#### Success Response (`200 OK`)
+```json
+{
+  "status": "success",
+  "vendor_bill_id": 101,
+  "approval_status": "NEED_HUMAN_APPROVAL"
+}
+```
+
+---
+
+### Production Hardening & HTTP Status Code Mapping
+
+`VendorBillApiController` inherits from `SfaApiController` and enforces strict production safeguards across both endpoints:
+- **In-Memory Rate Limiting**: Sliding-window limiter (**60 requests/min** per client IP, reverse-proxy aware when `proxy_mode = True`) that injects `X-RateLimit-Limit` and `X-RateLimit-Remaining` headers on every response (plus `Retry-After` on `429`).
+- **Database Transaction Rollback**: Every exception handler (`AccessError`, `UserError`, `ValidationError`, `ValueError`, `TypeError`, `psycopg2.IntegrityError`, and unexpected `Exception`) explicitly calls `user_env.cr.rollback()` before serializing the error JSON, preventing partial writes or aborted PostgreSQL transaction states.
+- **Schema Validation & Exception Isolation**: Strictly rejects malformed JSON, invalid `YYYY-MM-DD` date strings, boolean-as-number coercion, and `NaN`/`Infinity` floats; HTML-escapes user-supplied `reason` text; and masks internal ORM details on `AccessError` (`403`) and unexpected errors (`500`).
+- **Standardized HTTP Status Code Mapping**:
+
+| HTTP Status | Condition |
+|---|---|
+| `200 OK` | Idempotent replay on draft bill creation (`idempotent_replay: true`) or successful `[NEED_HUMAN_APPROVAL]` escalation |
+| `201 Created` | New Draft Vendor Bill (`in_invoice`) created successfully |
+| `400 Bad Request` | Malformed JSON, missing `vendor_name`, invalid date/type/non-finite numbers, missing purchase journal, or Odoo `UserError` / `ValidationError` |
+| `401 Unauthorized` | Missing, invalid, or inactive API key / Bearer token |
+| `403 Forbidden` | `AccessError` (insufficient RBAC permissions), non-SFA user group, or unauthorized `X-Company-Id` |
+| `404 Not Found` | `bill_id` does not exist or target `account.move` is not an `in_invoice` |
+| `409 Conflict` | Idempotency key reused across another `move_type` / `company_id`, or `psycopg2.IntegrityError` constraint violation |
+| `429 Too Many Requests` | Rate Guard threshold (`60 req/min`) exceeded |
+| `500 Internal Server Error` | Unhandled server exception (transaction rolled back and error details masked) |
+
+---
+
 ## 🚀 Installation & Deployment Guide
 
 ### 1. Copy Environment Configuration
-Copy the environment secret template to `.env` and the Odoo configuration template to `config/odoo.conf` (both files are protected by `.gitignore`):
+Copy the environment secret template to `.env` and the Odoo configuration template to `config/odoo.conf` (both files are protected by `.gitignore`; never commit real credentials):
 ```bash
 cp .env.example .env
 cp config/odoo.conf.template config/odoo.conf
 ```
+Configure the required variables in `.env` based on `.env.example`:
+```env
+DB_USER=odoo
+DB_PASSWORD=change_this_to_a_strong_database_password
+DB_NAME=odoo
+SFA_API_SECRET_KEY=<YOUR_SFA_API_KEY>
+```
 - **Database**: Adjust database credentials (`DB_USER`, `DB_PASSWORD`, `DB_NAME=odoo`) in `.env`.
+- **API Integration Key (`SFA_API_SECRET_KEY`)**: Set a strong random secret in `.env` for headless integrations such as `odoo_reconcile`, or use per-user Odoo Native API Keys (see Step 5 below).
 - **Master Password**: Odoo reads the database master password directly from `config/odoo.conf` (the `admin_passwd` parameter). The template provides a default development value `admin_passwd = admin_dev_password`. Change this value before deploying to production.
 - **Reverse Proxy (`proxy_mode`)**: `config/odoo.conf.template` has `proxy_mode = True` enabled by default so that the Werkzeug `ProxyFix` middleware accurately recognizes `X-Forwarded-For` headers behind reverse proxies (Nginx, Traefik, or Cloudflare), ensuring **Rate Guard** limits client IPs with precision.
 
 ### 2. Launch Docker Stack
-Start the containerized Odoo and PostgreSQL stack:
+Start the containerized Odoo 18 (`ibns_smart_ops_web` bound to `127.0.0.1:8069`) and PostgreSQL 16 (`ibns_smart_ops_db`) stack:
 ```bash
 docker compose up -d
 ```
@@ -472,7 +636,8 @@ addons/ibns_smart_ops/
 ├── __manifest__.py              # Module metadata, dependencies, security & view definitions
 ├── controllers/
 │   ├── __init__.py
-│   └── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter
+│   ├── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter
+│   └── vendor_bill_api.py       # Vendor Bill REST API: Draft in_invoice creation & NEED_HUMAN_APPROVAL escalation
 ├── models/
 │   ├── __init__.py
 │   ├── partner_tms.py           # Inherit res.partner: GPS, geofence radius, OSM preview iframe

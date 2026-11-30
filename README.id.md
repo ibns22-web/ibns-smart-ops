@@ -18,8 +18,8 @@
 
 ---
 
-> **Modul Backend TMS & Sales Force Automation (SFA) REST API untuk Odoo 18 Community.**  
-> Dirancang untuk memfasilitasi operasi distribusi logistik, visualisasi peta OpenStreetMap tersemat, validasi radius Geofencing, audit rekonsiliasi pengiriman vs penagihan, serta endpoint REST stateless yang aman dengan Rate Guard dan kontrol akses berbasis peran (RBAC).
+> **Modul Backend TMS, Sales Force Automation (SFA) & Vendor Bill REST API untuk Odoo 18 Community.**  
+> Dirancang untuk memfasilitasi operasi distribusi logistik, visualisasi peta OpenStreetMap tersemat, validasi radius Geofencing, audit rekonsiliasi pengiriman vs penagihan, integrasi dengan klien CLI pemrosesan faktur supplier *human-in-the-loop* **[odoo_reconcile](https://github.com/ibns22-web/odoo_reconcile)**, serta endpoint REST stateless yang aman dengan Rate Guard dan kontrol akses berbasis peran (RBAC).
 
 ---
 
@@ -327,20 +327,184 @@ Jika header `X-Idempotency-Key` yang sama dikirim ulang:
 
 ---
 
+## 🤝 Vendor Bill REST API & Integrasi Rekonsiliasi Otomatis
+
+Selain alur distribusi logistik dan SFA, `ibns_smart_ops` berperan sebagai backend ERP Odoo 18 untuk klien otomasi CLI **[odoo_reconcile](https://github.com/ibns22-web/odoo_reconcile)** guna memproses faktur supplier secara aman dengan mekanisme **human-in-the-loop** melalui [vendor_bill_api.py](addons/ibns_smart_ops/controllers/vendor_bill_api.py).
+
+### Arsitektur Human-in-the-Loop
+
+```
+┌─────────────────────────────────────┐
+│   odoo_reconcile (Klien CLI)        │  Mengekstrak & merekonsiliasi faktur supplier
+└──────────────┬──────────────────────┘
+               │ HTTPS + Authorization: Bearer <YOUR_SFA_API_KEY>
+               ▼
+┌─────────────────────────────────────────────────────────────────────────┐
+│  VendorBillApiController (mewarisi SfaApiController)                    │
+│  • Rate Guard (60 req/menit + header X-RateLimit-*)                     │
+│  • Autentikasi Token & RBAC (request.env(user=user), tanpa .sudo())     │
+│  • Validasi Ketat Skema JSON & Angka Finite                             │
+│  • Eksplisit user_env.cr.rollback() saat terjadi error                  │
+└──────┬───────────────────────────────────────────────────┬──────────────┘
+       │ POST /api/v1/vendor-bills/draft                   │ POST | PATCH /api/v1/vendor-bills/<id>/status
+       ▼                                                   ▼
+┌─────────────────────────────────────┐   ┌───────────────────────────────┐
+│ account.move (move_type='in_invoice')│   │ Chatter & Eskalasi Keuangan   │
+│ • Dibuat dalam status DRAFT saja    │   │ • Catatan [NEED_HUMAN_APPROVAL]│
+│ • Tanpa action_post() otomatis      │   │ • Aktivitas mail.mail_activity│
+│ • Catatan audit dikirim ke chatter  │   │   _data_todo untuk reviewer   │
+└─────────────────────────────────────┘   └───────────────────────────────┘
+```
+
+1. **Keamanan Akuntansi Draft-First**: Faktur supplier yang diekstrak oleh `odoo_reconcile` selalu dibuat berstatus **Draft** (`state='draft'`, tanpa memanggil `action_post()`), memastikan tidak ada utang yang belum terverifikasi langsung masuk ke buku besar akuntansi.
+2. **Eskalasi Selisih Data**: Ketika `odoo_reconcile` mendeteksi selisih nominal, item, atau kesesuaian Purchase Order, sistem menandai draft bill melalui endpoint status untuk mencatat peringatan `[NEED_HUMAN_APPROVAL]` di *chatter* dan menjadwalkan aktivitas tindak lanjut (`mail.mail_activity_data_todo`) bagi tim keuangan.
+
+---
+
+### 4. POST `/api/v1/vendor-bills/draft`
+
+Membuat Draft Vendor Bill (`account.move`, `move_type='in_invoice'`) dalam status **Draft** tanpa *auto-posting* (`action_post` sengaja tidak dipanggil), sekaligus mencatat log audit otomatis (`message_post`) pada *chatter* dokumen.
+
+#### Header
+- `Authorization: Bearer <YOUR_SFA_API_KEY>` *(wajib; juga mendukung `X-IBNS-KEY` maupun Odoo Native API Key per pengguna)*
+- `Content-Type: application/json` *(wajib)*
+- `Idempotency-Key: <UNIQUE_UUID>` atau `X-Idempotency-Key: <UNIQUE_UUID>` *(opsional; juga didukung melalui properti `idempotency_key` pada body JSON)*
+- `X-Company-Id: <COMPANY_ID>` *(opsional; pemilih konteks multi-perusahaan)*
+
+#### Spesifikasi Payload Request (JSON Body)
+- `vendor_name` *(string, wajib; alias `supplier`)*: Nama supplier. Dicari secara *case-insensitive* (`ilike`) pada `res.partner` dalam cakupan `[False, user_env.company.id]`; jika belum tersedia, sistem otomatis membuat partner supplier baru (`supplier_rank=1`).
+- `invoice_number` *(string, opsional)*: Nomor referensi faktur supplier yang disimpan pada `account.move.ref`.
+- `invoice_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal faktur yang divalidasi dengan `fields.Date.from_string()`. Jika dikosongkan, otomatis menggunakan tanggal konteks hari ini.
+- `due_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal jatuh tempo pembayaran (`invoice_date_due`) yang divalidasi dengan `fields.Date.from_string()`.
+- `items` *(array of objects, opsional; alias `lines`)*: Daftar baris item faktur:
+  - `description` *(string, opsional; alias `name`, default `"Item Supplier"`)*
+  - `quantity` *(number, opsional; default `1.0`, harus bernilai finite, tipe boolean ditolak)*
+  - `unit_price` *(number, opsional; alias `price_unit`, default `0.0`, harus bernilai finite, tipe boolean ditolak)*
+
+#### Contoh Request (cURL)
+```bash
+curl -X POST "http://localhost:8069/api/v1/vendor-bills/draft" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer <YOUR_SFA_API_KEY>" \
+     -H "Idempotency-Key: reconcile_bill_2026_0081" \
+     -d '{
+       "vendor_name": "PT Sumber Logistik Nusantara",
+       "invoice_number": "INV-SUP-2026-0081",
+       "invoice_date": "2026-11-30",
+       "due_date": "2026-12-30",
+       "items": [
+         {
+           "description": "Fleet Maintenance & Spare Parts",
+           "quantity": 2,
+           "unit_price": 750000.0
+         }
+       ]
+     }'
+```
+
+#### Contoh Response Sukses (`201 Created`)
+```json
+{
+  "status": "success",
+  "vendor_bill_id": 101,
+  "bill_name": "/",
+  "amount_total": 1500000.0,
+  "state": "draft",
+  "idempotent_replay": false
+}
+```
+
+#### Contoh Response Idempotent Replay (`200 OK`)
+Apabila `Idempotency-Key` / `X-Idempotency-Key` yang sama dikirim ulang untuk `in_invoice` dan perusahaan yang sama:
+```json
+{
+  "status": "success",
+  "vendor_bill_id": 101,
+  "bill_name": "/",
+  "amount_total": 1500000.0,
+  "state": "draft",
+  "idempotent_replay": true
+}
+```
+
+---
+
+### 5. POST / PATCH `/api/v1/vendor-bills/<int:bill_id>/status`
+
+Mengeskalasi Draft Vendor Bill yang sudah ada untuk ditinjau secara manual oleh tim keuangan dengan mencatat log `[NEED_HUMAN_APPROVAL]` pada *chatter* (`message_post`) serta menjadwalkan aktivitas tindak lanjut (`mail.mail_activity_data_todo`) yang ditugaskan kepada pengguna terautentikasi.
+
+#### Header
+- `Authorization: Bearer <YOUR_SFA_API_KEY>` *(wajib; juga mendukung `X-IBNS-KEY`)*
+- `Content-Type: application/json` *(wajib)*
+
+#### Spesifikasi Payload Request (JSON Body)
+- `reason` *(string, opsional)*: Penjelasan selisih atau alasan penahanan yang ditampilkan pada *chatter* dan catatan aktivitas To-Do (di-escape terhadap HTML via `markupsafe.escape()`). Nilai default: `"Selisih data terdeteksi oleh AI Reconciler"` jika dikosongkan.
+
+#### Contoh Request (cURL)
+```bash
+curl -X PATCH "http://localhost:8069/api/v1/vendor-bills/101/status" \
+     -H "Content-Type: application/json" \
+     -H "Authorization: Bearer <YOUR_SFA_API_KEY>" \
+     -d '{
+       "reason": "Selisih total antara PDF supplier OCR (1.550.000) dan Purchase Order (1.500.000)."
+     }'
+```
+
+#### Contoh Response Sukses (`200 OK`)
+```json
+{
+  "status": "success",
+  "vendor_bill_id": 101,
+  "approval_status": "NEED_HUMAN_APPROVAL"
+}
+```
+
+---
+
+### Production Hardening & Pemetaan Kode Status HTTP
+
+`VendorBillApiController` mewarisi `SfaApiController` dan menerapkan pengamanan standar produksi pada kedua endpoint:
+- **In-Memory Rate Limiting**: Pembatas *sliding window* (**60 request/menit** per IP klien, mendukung reverse proxy saat `proxy_mode = True`) yang menyisipkan header `X-RateLimit-Limit` dan `X-RateLimit-Remaining` pada setiap respons (serta `Retry-After` pada `429`).
+- **Database Transaction Rollback**: Setiap blok penangkap error (`AccessError`, `UserError`, `ValidationError`, `ValueError`, `TypeError`, `psycopg2.IntegrityError`, dan `Exception` tak terduga) selalu mengeksekusi `user_env.cr.rollback()` sebelum mengembalikan JSON error, mencegah penulisan parsial atau transaksi PostgreSQL menggantung.
+- **Validasi Skema & Isolasi Eksepsi**: Menolak JSON tidak valid, format tanggal selain `YYYY-MM-DD`, koersi tipe boolean sebagai angka, serta float non-finite (`NaN`/`Infinity`); melakukan *HTML-escape* pada teks `reason`; serta menyamarkan detail internal ORM pada `AccessError` (`403`) dan error sistem (`500`).
+- **Pemetaan Kode Status HTTP Terstandar**:
+
+| Kode Status HTTP | Kondisi |
+|---|---|
+| `200 OK` | *Idempotent replay* pada pembuatan draft (`idempotent_replay: true`) atau eskalasi `[NEED_HUMAN_APPROVAL]` berhasil |
+| `201 Created` | Draft Vendor Bill (`in_invoice`) baru berhasil dibuat |
+| `400 Bad Request` | JSON rusak, `vendor_name` kosong, format tanggal/tipe/angka tidak finite, jurnal pembelian tidak ditemukan, atau `UserError` / `ValidationError` |
+| `401 Unauthorized` | API key / Bearer token tidak ada, tidak valid, atau tidak aktif |
+| `403 Forbidden` | `AccessError` (hak akses RBAC tidak mencukupi), pengguna di luar grup SFA, atau akses `X-Company-Id` tidak sah |
+| `404 Not Found` | `bill_id` tidak ditemukan atau `account.move` bukan bertipe `in_invoice` |
+| `409 Conflict` | Kunci idempotensi dipakai ulang pada tipe dokumen / perusahaan berbeda, atau pelanggaran constraint `psycopg2.IntegrityError` |
+| `429 Too Many Requests` | Ambang batas Rate Guard (`60 req/menit`) terlampaui |
+| `500 Internal Server Error` | Eksepsi tak terduga di server (transaksi di-rollback dan detail error disamarkan) |
+
+---
+
 ## 🚀 Panduan Instalasi & Deployment
 
 ### 1. Salin Konfigurasi Lingkungan
-Salin template konfigurasi rahasia ke file `.env` dan template konfigurasi Odoo ke `config/odoo.conf` (keduanya dilindungi oleh `.gitignore`):
+Salin template konfigurasi rahasia ke file `.env` dan template konfigurasi Odoo ke `config/odoo.conf` (keduanya dilindungi oleh `.gitignore`; jangan pernah menyertakan kredensial asli ke repositori):
 ```bash
 cp .env.example .env
 cp config/odoo.conf.template config/odoo.conf
 ```
+Atur variabel lingkungan utama pada `.env` berdasarkan `.env.example`:
+```env
+DB_USER=odoo
+DB_PASSWORD=change_this_to_a_strong_database_password
+DB_NAME=odoo
+SFA_API_SECRET_KEY=<YOUR_SFA_API_KEY>
+```
 - **Database**: Sesuaikan parameter database (`DB_USER`, `DB_PASSWORD`, `DB_NAME=odoo`) pada `.env`.
+- **API Integration Key (`SFA_API_SECRET_KEY`)**: Tetapkan token acak yang kuat pada `.env` untuk integrasi *headless* seperti `odoo_reconcile`, atau gunakan Odoo Native API Key per pengguna (lihat Langkah 5 di bawah).
 - **Master Password**: Odoo membaca master password database secara langsung dari `config/odoo.conf` (parameter `admin_passwd`). File template telah menyediakan nilai default development `admin_passwd = admin_dev_password`. Ubah nilai ini langsung di `config/odoo.conf` sebelum digunakan di lingkungan produksi.
 - **Reverse Proxy (`proxy_mode`)**: Template `config/odoo.conf.template` telah mengaktifkan `proxy_mode = True` secara bawaan agar middleware Werkzeug `ProxyFix` mengenali header `X-Forwarded-For` saat Odoo dideploy di belakang reverse proxy (Nginx, Traefik, atau Cloudflare), sehingga **Rate Guard** membatasi kuota per alamat IP asli klien secara presisi.
 
 ### 2. Jalankan Stack Docker
-Jalankan stack container Odoo dan PostgreSQL:
+Jalankan stack container Odoo 18 (`ibns_smart_ops_web` pada `127.0.0.1:8069`) dan PostgreSQL 16 (`ibns_smart_ops_db`):
 ```bash
 docker compose up -d
 ```
@@ -472,7 +636,8 @@ addons/ibns_smart_ops/
 ├── __manifest__.py              # Metadata modul, dependensi, deklarasi security & view
 ├── controllers/
 │   ├── __init__.py
-│   └── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter
+│   ├── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter
+│   └── vendor_bill_api.py       # Vendor Bill REST API: Pembuatan Draft in_invoice & eskalasi NEED_HUMAN_APPROVAL
 ├── models/
 │   ├── __init__.py
 │   ├── partner_tms.py           # Inherit res.partner: GPS, radius geofence, OSM preview iframe

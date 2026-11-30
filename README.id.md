@@ -14,7 +14,7 @@
 
 [![Odoo 18 Backend Demo - ibns_smart_ops](https://img.youtube.com/vi/3zt5PyM0UMo/hqdefault.jpg)](https://youtu.be/3zt5PyM0UMo)
 
-> ▶️ **[Tonton Video Demo Teknis (35 Detik)](https://youtu.be/3zt5PyM0UMo)** — *Eksekusi automated HttpCase Integration Tests (kini diperluas menjadi 38 test suites, `0 failed`), visualisasi OpenStreetMap tersemat, audit Geofencing Haversine, dan pembuatan faktur otomatis (`account.move`).*
+> ▶️ **[Tonton Video Demo Teknis (35 Detik)](https://youtu.be/3zt5PyM0UMo)** — *Eksekusi automated HttpCase Integration Tests (kini diperluas menjadi 42 test suites, `0 failed`), visualisasi OpenStreetMap tersemat, audit Geofencing Haversine, dan pembuatan faktur otomatis (`account.move`).*
 
 ---
 
@@ -74,9 +74,9 @@ Semua endpoint didekorasi dengan `save_session=False`, memastikan Odoo tidak mem
 | ![Tampilan Peta Outlet & Validasi Geofencing SFA](docs/screenshots/01-odoo-sfa-location.png) | ![Verifikasi REST API JSON & Geofencing Response](docs/screenshots/02-api-json-verification.png) |
 | *Iframe OpenStreetMap tersemat dengan koordinat GPS, radius geofence, dan integrasi Google Maps* | *Verifikasi eksekusi REST API SFA, respon JSON geofence verified, dan atribusi pengguna* |
 
-### 2. Hasil Eksekusi Automated Test Suite (38 Tests Pass)
-![Hasil Eksekusi 38 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
-*Eksekusi seluruh 38 integration test suite (HttpCase) di lingkungan Odoo 18: 0 failed, 0 errors (100% lulus, diperluas dari 32 menjadi 38 test suites).*
+### 2. Hasil Eksekusi Automated Test Suite (42 Tests Pass)
+![Hasil Eksekusi 42 Integration Tests Odoo 18](docs/screenshots/03-test-suite-32-passing.png)
+*Eksekusi seluruh 42 integration test suite (HttpCase) di lingkungan Odoo 18: 0 failed, 0 errors (100% lulus, diperluas dari 32 menjadi 42 test suites).*
 
 ---
 
@@ -394,7 +394,7 @@ Jika ingin mengintegrasikan sistem backend tanpa bergantung pada profil pengguna
 
 ## 🧪 Panduan Menjalankan Automated Test Suite
 
-Modul ini dilengkapi dengan **38 integration test suite** yang berjalan otomatis pada framework Odoo `HttpCase` ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
+Modul ini dilengkapi dengan **42 integration test suite** yang berjalan otomatis pada framework Odoo `HttpCase` ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
 
 ### 1. Perintah Menjalankan Seluruh Test
 Jalankan perintah berikut di terminal:
@@ -447,6 +447,10 @@ docker compose exec web /entrypoint.sh odoo -d odoo --http-port=8070 --test-tags
 36. `test_36`: **Penolakan Kredensial Pengguna Non-SFA (HTTP 403)**: Memverifikasi otorisasi grup SFA pada `_authenticate_request()`; pengguna internal standar (hanya anggota `base.group_user`, bukan anggota grup SFA maupun `base.group_system`) dengan Native API Key valid ditolak dengan HTTP 403 (`"Forbidden: User does not have SFA API access"`) pada seluruh endpoint SFA tanpa membocorkan nama grup/modul internal, sedangkan driver dan administrator tetap lolos autentikasi (HTTP 200).
 37. `test_37`: **Fallback Kunci Sistem ke Pengguna Layanan (Service User)**: Memverifikasi mekanisme fallback autentikasi system integration key saat konfigurasi `sfa_api_user_id` kosong/False; request otomatis dialihkan ke technical service user (`ibns_smart_ops.user_sfa_api_service`) secara aman dengan atribusi `"authenticated_user": "SFA API System Service"` (HTTP 200), serta penolakan bersih dengan HTTP 401 saat user service dinonaktifkan (`active=False`).
 38. `test_38`: **Kalkulasi Haversine Titik Antipodal Bebas Domain Error**: Memverifikasi koreksi batas domain trigonometri formula Haversine (clamping `a = min(1.0, max(0.0, a))`) saat memproses pasangan koordinat GPS antipodal ekstrem (misal `12.345678, 98.765432` vs `-12.345678, -81.234568`) tanpa memicu `ValueError: math domain error`, menjamin endpoint check-in mengembalikan HTTP 200 dengan perhitungan jarak antipodal 20.015.086,8 meter.
+39. `test_39`: **Penolakan Mismatch `X-Company-Id` Eksplisit (HTTP 400/403)**: Memverifikasi isolasi ketat multi-perusahaan pada `sync_visit_data` dan `create_invoice`; pengiriman header `X-Company-Id` yang bentrok dengan `partner.company_id` atau `sale_order.company_id` ditolak dengan HTTP 400 (atau HTTP 403 jika di luar `user.company_ids`) tanpa mengalihkan `target_company` secara diam-diam.
+40. `test_40`: **Isolasi Ketat `get_outlets` Multi-Company**: Memverifikasi `GET /api/v1/sfa/outlets` memfilter outlet secara ketat ke `[False, user_env.company.id]` agar data antar-perusahaan dalam `user.company_ids` tidak tercampur baik dengan maupun tanpa header `X-Company-Id`.
+41. `test_41`: **Autentikasi Bearer Token Case-Insensitive (RFC 6750)**: Memverifikasi `_authenticate_request()` menerima skema `Authorization: bearer <token>` dalam huruf kecil maupun campuran (HTTP 200) serta menolak header bearer kosong (HTTP 401).
+42. `test_42`: **Rate Limiter Reverse-Proxy Aware & Isolasi Kuota Per IP**: Memverifikasi `_get_client_ip()` memisahkan kuota 60 req/menit per IP klien melalui `CF-Connecting-IP` dan hop pertama `X-Forwarded-For` saat `proxy_mode` aktif, menyertakan header `X-RateLimit-Limit` dan `X-RateLimit-Remaining` pada respons HTTP 200 maupun 429, serta fallback ke `remote_addr` saat `proxy_mode` nonaktif untuk mencegah spoofing header.
 
 ---
 
@@ -480,7 +484,7 @@ addons/ibns_smart_ops/
 │   └── ir.model.access.csv      # Hak akses ACL per grup (tanpa izin unlink bebas)
 ├── tests/
 │   ├── __init__.py
-│   └── test_sfa_api.py          # 38 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   └── test_sfa_api.py          # 42 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
 └── views/
     ├── account_move_views.xml   # Pewarisan form view account.move untuk menampilkan field sfa_idempotency_key di Info Akuntansi
     ├── delivery_route_views.xml # Form & list inherit stock.picking: Tab TMS & badge Delivered vs Invoiced

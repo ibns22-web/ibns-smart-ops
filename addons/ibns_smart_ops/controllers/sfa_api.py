@@ -17,6 +17,7 @@ import psycopg2
 from odoo import http, fields
 from odoo.http import request, Response
 from odoo.exceptions import AccessDenied, AccessError, UserError, ValidationError
+from odoo.tools import config as odoo_config
 
 _logger = logging.getLogger(__name__)
 
@@ -25,8 +26,10 @@ _logger = logging.getLogger(__name__)
 # -------------------------------------------------------------------------
 RATE_LIMIT_WINDOW = 60  # Jendela waktu dalam detik
 RATE_LIMIT_MAX_REQUESTS = 60  # Maksimum request per jendela waktu
+RATE_LIMIT_CLEANUP_INTERVAL = 60  # Interval pembersihan global dalam detik
 _rate_limit_records = defaultdict(list)
 _rate_limit_lock = threading.Lock()
+_rate_limit_last_cleanup = 0.0
 
 
 def _calculate_haversine_distance(lat1, lon1, lat2, lon2):
@@ -47,29 +50,62 @@ def _calculate_haversine_distance(lat1, lon1, lat2, lon2):
 
 class SfaApiController(http.Controller):
 
+    def _get_client_ip(self):
+        """Menentukan IP klien secara aman dengan kesadaran reverse proxy (Cloudflare / Nginx / Traefik).
+        Header proxy (CF-Connecting-IP dan X-Forwarded-For) hanya dipercaya apabila konfigurasi
+        proxy_mode aktif pada Odoo (mencegah header spoofing), dengan fallback ke remote_addr.
+        """
+        if odoo_config.get('proxy_mode'):
+            cf_ip = request.httprequest.headers.get('CF-Connecting-IP')
+            if cf_ip and cf_ip.strip():
+                return cf_ip.strip()
+
+            forwarded_for = request.httprequest.environ.get('HTTP_X_FORWARDED_FOR')
+            if forwarded_for:
+                first_ip = forwarded_for.split(',')[0].strip()
+                if first_ip:
+                    return first_ip
+
+        return request.httprequest.remote_addr or 'unknown_ip'
+
+    def _with_rate_limit_headers(self, response, rate_headers):
+        """Menambahkan header informasi kuota Rate Guard ke objek Response."""
+        if response is not None and rate_headers:
+            for header_name, header_val in rate_headers.items():
+                response.headers[header_name] = header_val
+        return response
+
     def _check_rate_guard(self):
         """Memeriksa ambang batas frekuensi request (Rate Guard).
-        Membersihkan timestamp yang sudah kedaluwarsa (> 60 detik) untuk mencegah memory leak.
-        Mengembalikan Response HTTP 429 jika melebihi batas (60 req/menit), atau None jika diizinkan.
-        Dilindungi _rate_limit_lock agar aman digunakan pada konkurensi multi-thread.
+        Hanya memfilter timestamp milik client_ip saat ini pada setiap request agar minim
+        lock contention, dan melakukan pembersihan global seluruh key secara berkala
+        (setiap RATE_LIMIT_CLEANUP_INTERVAL detik) untuk mencegah memory leak.
+        Mengembalikan tuple (rate_headers, error_response).
         """
+        global _rate_limit_last_cleanup
         now = time.time()
         window_start = now - RATE_LIMIT_WINDOW
 
-        # Identifikasi klien berdasarkan IP
-        client_ip = request.httprequest.remote_addr or 'unknown_ip'
+        client_ip = self._get_client_ip()
 
         with _rate_limit_lock:
-            # Bersihkan timestamp kedaluwarsa (> 60 detik) dari seluruh record agar tidak terjadi memory leak
-            stale_identifiers = []
-            for ident, record_times in list(_rate_limit_records.items()):
-                valid_times = [t for t in record_times if t > window_start]
+            if now - _rate_limit_last_cleanup >= RATE_LIMIT_CLEANUP_INTERVAL:
+                stale_identifiers = []
+                for ident, record_times in list(_rate_limit_records.items()):
+                    valid_times = [t for t in record_times if t > window_start]
+                    if valid_times:
+                        _rate_limit_records[ident] = valid_times
+                    else:
+                        stale_identifiers.append(ident)
+                for ident in stale_identifiers:
+                    _rate_limit_records.pop(ident, None)
+                _rate_limit_last_cleanup = now
+            elif client_ip in _rate_limit_records:
+                valid_times = [t for t in _rate_limit_records[client_ip] if t > window_start]
                 if valid_times:
-                    _rate_limit_records[ident] = valid_times
+                    _rate_limit_records[client_ip] = valid_times
                 else:
-                    stale_identifiers.append(ident)
-            for ident in stale_identifiers:
-                _rate_limit_records.pop(ident, None)
+                    _rate_limit_records.pop(client_ip, None)
 
             valid_timestamps = _rate_limit_records[client_ip]
 
@@ -77,7 +113,7 @@ class SfaApiController(http.Controller):
                 oldest = valid_timestamps[0]
                 retry_after = max(1, int(RATE_LIMIT_WINDOW - (now - oldest)) + 1)
                 _logger.warning("Rate limit exceeded for IP %s (%d requests in 60s)", client_ip, len(valid_timestamps))
-                return Response(
+                return None, Response(
                     json.dumps({
                         "status": "error",
                         "message": f"Too Many Requests: Rate limit of {RATE_LIMIT_MAX_REQUESTS} req/min exceeded. Retry after {retry_after}s."
@@ -92,7 +128,12 @@ class SfaApiController(http.Controller):
                 )
 
             _rate_limit_records[client_ip].append(now)
-            return None
+            remaining = max(0, RATE_LIMIT_MAX_REQUESTS - len(_rate_limit_records[client_ip]))
+            rate_headers = {
+                "X-RateLimit-Limit": str(RATE_LIMIT_MAX_REQUESTS),
+                "X-RateLimit-Remaining": str(remaining),
+            }
+            return rate_headers, None
 
     def _sanitize_record(self, data):
         """Mengubah representasi nilai False internal Odoo dan koordinat kosong menjadi None (null di JSON).
@@ -164,9 +205,11 @@ class SfaApiController(http.Controller):
         try:
             token = request.httprequest.headers.get('X-IBNS-KEY')
             if not token:
-                auth_header = request.httprequest.headers.get('Authorization', '')
-                if auth_header.startswith('Bearer '):
+                auth_header = (request.httprequest.headers.get('Authorization') or '').lstrip()
+                if auth_header[:7].lower() == 'bearer ':
                     token = auth_header[7:].strip()
+                elif auth_header.lower() == 'bearer':
+                    token = ''
                 else:
                     token = auth_header.strip()
 
@@ -273,30 +316,32 @@ class SfaApiController(http.Controller):
         """Membangun environment Odoo untuk user terautentikasi dengan konteks multi-company yang valid.
         Memastikan 'allowed_company_ids' selalu terisi dari user.company_ids agar tidak terblokir
         oleh Record Rules multi-company, dan menempatkan target_company di urutan pertama sebagai active company.
-        Mendukung juga preferensi company via header 'X-Company-Id'.
-        Mengembalikan tuple (user_env, error_response).
+        Mendukung juga preferensi company via header 'X-Company-Id' dan menandai explicit_company=True
+        apabila header tersebut dikirim oleh klien.
+        Mengembalikan tuple (user_env, explicit_company, error_response).
         """
         user_companies = user.company_ids
         if not user_companies:
             user_companies = user.company_id
 
-        has_cid_header = 'X-Company-Id' in request.httprequest.headers or 'x-company-id' in request.httprequest.headers
         raw_cid = request.httprequest.headers.get('X-Company-Id')
-        if not has_cid_header and raw_cid is not None:
-            has_cid_header = True
+        has_cid_header = (
+            raw_cid is not None
+            or 'X-Company-Id' in request.httprequest.headers
+            or 'x-company-id' in request.httprequest.headers
+        )
+        explicit_company = bool(has_cid_header)
 
-        if target_company:
-            active_company = target_company if target_company in user_companies else (user.company_id if user.company_id in user_companies else user_companies[0])
-        elif has_cid_header:
+        if explicit_company:
             if isinstance(raw_cid, (bool, float)) or raw_cid is None:
-                return None, Response(
+                return None, explicit_company, Response(
                     json.dumps({"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}),
                     content_type="application/json;charset=utf-8",
                     status=400
                 )
             cid_str = str(raw_cid).strip()
             if not cid_str:
-                return None, Response(
+                return None, explicit_company, Response(
                     json.dumps({"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}),
                     content_type="application/json;charset=utf-8",
                     status=400
@@ -304,32 +349,69 @@ class SfaApiController(http.Controller):
             try:
                 cid = int(cid_str)
                 if cid <= 0 or not cid_str.isdigit():
-                    return None, Response(
+                    return None, explicit_company, Response(
                         json.dumps({"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}),
                         content_type="application/json;charset=utf-8",
                         status=400
                     )
             except (ValueError, TypeError):
-                return None, Response(
+                return None, explicit_company, Response(
                     json.dumps({"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}),
                     content_type="application/json;charset=utf-8",
                     status=400
                 )
 
             if cid not in user_companies.ids:
-                return None, Response(
+                return None, explicit_company, Response(
                     json.dumps({"status": "error", "message": "Forbidden: You do not have access to the requested company"}),
                     content_type="application/json;charset=utf-8",
                     status=403
                 )
 
             active_company = user_companies.filtered(lambda c: c.id == cid)[0]
+        elif target_company:
+            active_company = target_company if target_company in user_companies else (user.company_id if user.company_id in user_companies else user_companies[0])
         else:
             active_company = user.company_id if user.company_id in user_companies else user_companies[0]
 
         allowed_ids = [active_company.id] + [cid for cid in user_companies.ids if cid != active_company.id]
         ctx = dict(request.env.context, allowed_company_ids=allowed_ids)
-        return request.env(user=user, context=ctx), None
+        return request.env(user=user, context=ctx), explicit_company, None
+
+    def _resolve_record_company(self, user, user_env, explicit_company, record, record_label):
+        """Memvalidasi batas perusahaan pada record (partner atau sale.order) terhadap user_env.
+        Jika header X-Company-Id dikirim eksplisit (explicit_company=True) dan record milik perusahaan
+        berbeda, menolak dengan HTTP 400 (company mismatch) alih-alih mengalihkan target_company diam-diam.
+        Auto-resolve hanya dijalankan ketika explicit_company=False.
+        Mengembalikan tuple (resolved_env, error_response).
+        """
+        rec_company = record.company_id
+        if not rec_company:
+            return user_env, None
+
+        if rec_company not in user.company_ids:
+            return None, Response(
+                json.dumps({"status": "error", "message": f"Forbidden: You do not have access to the {record_label}'s company"}),
+                content_type="application/json;charset=utf-8",
+                status=403
+            )
+
+        if rec_company != user_env.company:
+            if explicit_company:
+                return None, Response(
+                    json.dumps({
+                        "status": "error",
+                        "message": f"Company mismatch: {record_label.capitalize()} belongs to a different company than the requested X-Company-Id"
+                    }),
+                    content_type="application/json;charset=utf-8",
+                    status=400
+                )
+            resolved_env, _, env_error = self._get_user_env(user, target_company=rec_company)
+            if env_error:
+                return None, env_error
+            return resolved_env, None
+
+        return user_env, None
 
     def _is_idempotent_payload_matching(self, existing_move, partner, target_company, sale_order=None, amount=None):
         """Memvalidasi kesesuaian parameter payload request dengan faktur (account.move) yang sudah ada
@@ -361,15 +443,17 @@ class SfaApiController(http.Controller):
         Stateless: save_session=False mencegah pembuatan session cookie.
         Dilindungi Rate Guard (ambang batas request).
         """
-        rate_error = self._check_rate_guard()
+        rate_headers, rate_error = self._check_rate_guard()
         if rate_error:
             return rate_error
+        return self._with_rate_limit_headers(self._handle_get_outlets(**kwargs), rate_headers)
 
+    def _handle_get_outlets(self, **kwargs):
         user, auth_error = self._authenticate_request()
         if auth_error:
             return auth_error
 
-        user_env, env_error = self._get_user_env(user)
+        user_env, _, env_error = self._get_user_env(user)
         if env_error:
             return env_error
 
@@ -399,7 +483,10 @@ class SfaApiController(http.Controller):
                 pass
 
         try:
-            domain = [('customer_rank', '>', 0)]
+            domain = [
+                ('customer_rank', '>', 0),
+                ('company_id', 'in', [False, user_env.company.id]),
+            ]
             if kwargs.get('outlet_zone'):
                 domain.append(('outlet_zone', '=', kwargs.get('outlet_zone')))
 
@@ -449,10 +536,12 @@ class SfaApiController(http.Controller):
         Mencatat pesan ke chatter partner sebagai Markup HTML yang valid.
         Dilengkapi validasi Geofencing: Menghitung jarak GPS check-in dengan koordinat outlet terdaftar.
         """
-        rate_error = self._check_rate_guard()
+        rate_headers, rate_error = self._check_rate_guard()
         if rate_error:
             return rate_error
+        return self._with_rate_limit_headers(self._handle_sync_visit_data(**post), rate_headers)
 
+    def _handle_sync_visit_data(self, **post):
         user, auth_error = self._authenticate_request()
         if auth_error:
             return auth_error
@@ -476,7 +565,7 @@ class SfaApiController(http.Controller):
                 status=400
             )
 
-        user_env, env_error = self._get_user_env(user)
+        user_env, explicit_company, env_error = self._get_user_env(user)
         if env_error:
             return env_error
 
@@ -488,11 +577,10 @@ class SfaApiController(http.Controller):
                     content_type="application/json;charset=utf-8",
                     status=404
                 )
-            if partner.company_id and partner.company_id in user.company_ids and partner.company_id != user_env.company:
-                user_env, env_error = self._get_user_env(user, target_company=partner.company_id)
-                if env_error:
-                    return env_error
-                partner = partner.with_env(user_env)
+            user_env, company_error = self._resolve_record_company(user, user_env, explicit_company, partner, "outlet")
+            if company_error:
+                return company_error
+            partner = partner.with_env(user_env)
         except (ValueError, TypeError):
             return Response(
                 json.dumps({"status": "error", "message": "Invalid outlet_id format"}),
@@ -625,10 +713,12 @@ class SfaApiController(http.Controller):
         """Membuat dan memposting faktur penjualan (account.move) secara atomik.
         Dilindungi Rate Guard dan Idempotency Guard.
         """
-        rate_error = self._check_rate_guard()
+        rate_headers, rate_error = self._check_rate_guard()
         if rate_error:
             return rate_error
+        return self._with_rate_limit_headers(self._handle_create_invoice(**post), rate_headers)
 
+    def _handle_create_invoice(self, **post):
         user, auth_error = self._authenticate_request()
         if auth_error:
             return auth_error
@@ -738,7 +828,7 @@ class SfaApiController(http.Controller):
         if idempotency_key:
             idempotency_key = str(idempotency_key).strip()
 
-        user_env, env_error = self._get_user_env(user)
+        user_env, explicit_company, env_error = self._get_user_env(user)
         if env_error:
             return env_error
 
@@ -750,6 +840,10 @@ class SfaApiController(http.Controller):
                     content_type="application/json;charset=utf-8",
                     status=400
                 )
+            user_env, company_error = self._resolve_record_company(user, user_env, explicit_company, partner, "partner")
+            if company_error:
+                return company_error
+            partner = partner.with_env(user_env)
         except (ValueError, TypeError):
             return Response(
                 json.dumps({"status": "error", "message": "Invalid partner_id format"}),
@@ -764,12 +858,7 @@ class SfaApiController(http.Controller):
                 status=403
             )
 
-        # Evaluasi target company berdasarkan partner (atau fallback active company user)
-        target_company = partner.company_id if partner.company_id and partner.company_id in user.company_ids else user_env.company
-        user_env, env_error = self._get_user_env(user, target_company=target_company)
-        if env_error:
-            return env_error
-        partner = partner.with_env(user_env)
+        target_company = user_env.company
 
         sale_order = None
         if sale_order_id is not None:
@@ -781,25 +870,33 @@ class SfaApiController(http.Controller):
                         content_type="application/json;charset=utf-8",
                         status=400
                     )
-                if sale_order.partner_id.id != partner.id:
-                    return Response(
-                        json.dumps({"status": "error", "message": "Sale order does not belong to the specified partner"}),
-                        content_type="application/json;charset=utf-8",
-                        status=400
-                    )
                 if sale_order.company_id not in user.company_ids:
                     return Response(
                         json.dumps({"status": "error", "message": "Forbidden: You do not have access to the sale order's company"}),
                         content_type="application/json;charset=utf-8",
                         status=403
                     )
-                if sale_order.company_id in user.company_ids and sale_order.company_id != user_env.company:
-                    target_company = sale_order.company_id
-                    user_env, env_error = self._get_user_env(user, target_company=target_company)
-                    if env_error:
-                        return env_error
-                    partner = partner.with_env(user_env)
-                    sale_order = sale_order.with_env(user_env)
+                if sale_order.partner_id.id != partner.id:
+                    return Response(
+                        json.dumps({"status": "error", "message": "Sale order does not belong to the specified partner"}),
+                        content_type="application/json;charset=utf-8",
+                        status=400
+                    )
+                if not explicit_company and partner.company_id and sale_order.company_id and partner.company_id != sale_order.company_id:
+                    return Response(
+                        json.dumps({
+                            "status": "error",
+                            "message": "Company mismatch: Sale order company does not match partner company"
+                        }),
+                        content_type="application/json;charset=utf-8",
+                        status=400
+                    )
+                user_env, company_error = self._resolve_record_company(user, user_env, explicit_company, sale_order, "sale order")
+                if company_error:
+                    return company_error
+                target_company = user_env.company
+                partner = partner.with_env(user_env)
+                sale_order = sale_order.with_env(user_env)
             except AccessError as ae:
                 _logger.warning("AccessError browsing sale.order %s by user %s: %s", sale_order_id, user.login, str(ae))
                 return Response(

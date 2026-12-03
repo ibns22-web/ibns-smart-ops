@@ -9,7 +9,10 @@
             <xpath expr="//form" position="inside">
                 <app data-string="IBNS Smart Ops" string="TMS &amp; SFA Ops" name="ibns_smart_ops" groups="ibns_smart_ops.group_sfa_manager">
                     <block title="Headless SFA API Security &amp; Credentials" id="sfa_api_security_settings">
-                        <setting id="sfa_api_key_setting" help="Static integration bearer key for external systems (optional fallback to per-user API keys). Stored in system parameters (ir.config_parameter).">
+                        <setting id="sfa_allow_static_fallback_setting" help="Allow static fallback keys (SFA_API_SECRET_KEY / ir.config_parameter) instead of per-user Odoo Native API keys. Disabled by default for security.">
+                            <field name="allow_static_fallback_key"/>
+                        </setting>
+                        <setting id="sfa_api_key_setting" help="Static integration bearer key for external systems (requires Allow Static Fallback API Key enabled and >= 32 characters). Stored in system parameters (ir.config_parameter).">
                             <field name="sfa_api_key" password="True"/>
                         </setting>
                         <setting id="sfa_api_user_setting" help="Designated system user whose access rights are applied to integration API calls. Prevents superuser privilege escalation.">

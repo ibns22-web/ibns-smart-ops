@@ -17,8 +17,6 @@ class TestSfaApi(HttpCase):
     @classmethod
     def setUpClass(cls):
         super().setUpClass()
-        cls.valid_token = f"test_suite_dummy_key_do_not_use_in_prod_{uuid.uuid4().hex}"
-        cls.driver_token = f"test_suite_driver_dummy_key_do_not_use_in_prod_{uuid.uuid4().hex}"
         cls.endpoint = "/api/v1/sfa/outlets"
 
         # 1. User Manager SFA (memiliki hak akses billing / faktur)
@@ -62,9 +60,18 @@ class TestSfaApi(HttpCase):
             ]
         })
 
-        # Daftarkan API key test ke sistem parameter
-        cls.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', cls.valid_token)
-        cls.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(cls.sfa_manager.id))
+        # Terbitkan Odoo Native API Keys per pengguna (static fallback key tetap nonaktif secara default)
+        cls.valid_token = cls.env['res.users.apikeys'].with_user(cls.sfa_manager).sudo()._generate(
+            scope='rpc',
+            name=f'Test Manager Key {uuid.uuid4().hex[:8]}',
+            expiration_date=None,
+        )
+        cls.driver_token = cls.env['res.users.apikeys'].with_user(cls.sfa_driver).sudo()._generate(
+            scope='rpc',
+            name=f'Test Driver Key {uuid.uuid4().hex[:8]}',
+            expiration_date=None,
+        )
+        cls.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'False')
 
         # Setup data dummy outlet (res.partner) dengan koordinat GPS dan radius geofence 150m
         cls.test_outlet = cls.env['res.partner'].create({
@@ -412,10 +419,6 @@ class TestSfaApi(HttpCase):
         """Memverifikasi batasan hak akses akun Driver (group_sfa_user):
         - Driver BISA mengakses outlet dan submit visit
         - Driver DITOLAK (HTTP 403) saat mencoba membuat faktur penjualan"""
-        # Konfigurasi sistem untuk menjalankan request dengan identitas Driver
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', self.driver_token)
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(self.sfa_driver.id))
-
         driver_headers = {
             'X-IBNS-KEY': self.driver_token,
             'Content-Type': 'application/json'
@@ -728,9 +731,11 @@ class TestSfaApi(HttpCase):
         # Pastikan email benar-benar kosong
         no_email_user.partner_id.email = False
 
-        no_email_token = f"test_suite_no_email_dummy_key_do_not_use_in_prod_{uuid.uuid4().hex}"
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', no_email_token)
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(no_email_user.id))
+        no_email_token = self.env['res.users.apikeys'].with_user(no_email_user).sudo()._generate(
+            scope='rpc',
+            name=f'Test No Email Key {uuid.uuid4().hex[:8]}',
+            expiration_date=None,
+        )
 
         headers = {
             'X-IBNS-KEY': no_email_token,
@@ -1224,25 +1229,17 @@ class TestSfaApi(HttpCase):
         self.assertTrue(invoice_id)
 
         # 2. Driver mencoba probing key faktur tersebut via endpoint /api/v1/sfa/invoices
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', self.driver_token)
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(self.sfa_driver.id))
-
         driver_headers = {
             'X-IBNS-KEY': self.driver_token,
             'Content-Type': 'application/json',
             'X-Idempotency-Key': secret_key,
         }
-        try:
-            res_driver_probe = self.url_open('/api/v1/sfa/invoices',
-                                             data=json.dumps({'partner_id': self.test_outlet.id, 'amount': 150000.0}),
-                                             headers=driver_headers)
-            # Driver HARUS ditolak dengan HTTP 403, BUKAN HTTP 200 (yang akan membocorkan data faktur)
-            self.assertEqual(res_driver_probe.status_code, 403, "Driver tanpa izin billing harus mendapat HTTP 403 saat replay key")
-            self.assertIn("Insufficient permissions", res_driver_probe.json().get("message", ""))
-        finally:
-            # Kembalikan konfigurasi token ke manager
-            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', self.valid_token)
-            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(self.sfa_manager.id))
+        res_driver_probe = self.url_open('/api/v1/sfa/invoices',
+                                         data=json.dumps({'partner_id': self.test_outlet.id, 'amount': 150000.0}),
+                                         headers=driver_headers)
+        # Driver HARUS ditolak dengan HTTP 403, BUKAN HTTP 200 (yang akan membocorkan data faktur)
+        self.assertEqual(res_driver_probe.status_code, 403, "Driver tanpa izin billing harus mendapat HTTP 403 saat replay key")
+        self.assertIn("Insufficient permissions", res_driver_probe.json().get("message", ""))
 
         # --- Bagian 2: Pengujian Multi-Company Data Leak Isolation ---
         # Buat Perusahaan C (terpisah sama sekali dari manager)
@@ -1911,8 +1908,6 @@ class TestSfaApi(HttpCase):
 
         # 3. Masking Pesan AccessError: Tidak mengandung string teknis ORM internal
         # 3a. Pengujian menggunakan akun Driver (tanpa izin pembuatan faktur / account.move)
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', self.driver_token)
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(self.sfa_driver.id))
         driver_headers = {
             'X-IBNS-KEY': self.driver_token,
             'Content-Type': 'application/json',
@@ -1929,8 +1924,6 @@ class TestSfaApi(HttpCase):
             self.assertNotIn(technical_str, msg_driver.lower(), f"Pesan error tidak boleh membocorkan string teknis '{technical_str}'")
 
         # 3b. Pengujian simulasi AccessError saat message_post di sync_visit_data
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', self.valid_token)
-        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(self.sfa_manager.id))
         from unittest.mock import patch
         with patch.object(type(self.env['res.partner']), 'message_post', side_effect=AccessError("Document model res.partner restricted by record rules")):
             res_visit_err = self.url_open(
@@ -2040,18 +2033,17 @@ class TestSfaApi(HttpCase):
         self.assertEqual(res_admin.json().get('authenticated_user'), admin_user.name)
 
     def test_37_system_key_fallback_to_service_user(self):
-        """Memverifikasi perbaikan bug AccessError pada fallback autentikasi service_user:
-        1. Konfigurasi ir.config_parameter dengan sfa_api_key terisi sebuah kunci valid,
-           sedangkan sfa_api_user_id kosong/dihapus.
-        2. Request stateless ke GET /api/v1/sfa/outlets dengan header X-IBNS-KEY berisi
-           kunci tersebut berhasil mendapatkan HTTP 200, status == 'success',
-           dan authenticated_user == 'SFA API System Service'.
-        3. Jika ibns_smart_ops.user_sfa_api_service dinonaktifkan sementara (active = False),
-           request yang sama ditolak bersih dengan HTTP 401.
+        """Memverifikasi kebijakan keamanan & fallback service_user pada static fallback key:
+        1. Secara default (allow_static_fallback_key=False), static fallback key ditolak dengan HTTP 401.
+        2. Saat allow_static_fallback_key='True', kunci < 32 karakter atau placeholder ditolak HTTP 401.
+        3. Dengan allow_static_fallback_key='True' dan kunci >= 32 karakter non-placeholder serta
+           sfa_api_user_id kosong, request terautentikasi sebagai 'SFA API System Service' (HTTP 200).
+        4. Jika ibns_smart_ops.user_sfa_api_service nonaktif (active=False), ditolak HTTP 401.
         """
         fallback_key = f"system_fallback_key_{uuid.uuid4().hex}"
         self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', fallback_key)
         self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', False)
+        self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'False')
 
         service_user = self.env.ref('ibns_smart_ops.user_sfa_api_service')
         self.assertTrue(service_user.exists(), "User service SFA API harus ada")
@@ -2060,7 +2052,24 @@ class TestSfaApi(HttpCase):
         headers = {'X-IBNS-KEY': fallback_key}
 
         try:
-            # 1. Request saat user_sfa_api_service aktif -> Berhasil HTTP 200
+            # 0. Default allow_static_fallback_key=False -> ditolak 401
+            res_disabled = self.url_open('/api/v1/sfa/outlets', headers=headers)
+            self.assertEqual(res_disabled.status_code, 401, "Static fallback key harus ditolak saat allow_static_fallback_key=False")
+
+            # Aktifkan allow_static_fallback_key dan pastikan kunci pendek (< 32) & placeholder ditolak
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'True')
+
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', 'short_key_under_32')
+            res_short = self.url_open('/api/v1/sfa/outlets', headers={'X-IBNS-KEY': 'short_key_under_32'})
+            self.assertEqual(res_short.status_code, 401, "Static key < 32 karakter harus ditolak")
+
+            placeholder = 'change_this_to_a_random_64_character_hex_token'
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', placeholder)
+            res_placeholder = self.url_open('/api/v1/sfa/outlets', headers={'X-IBNS-KEY': placeholder})
+            self.assertEqual(res_placeholder.status_code, 401, "Static placeholder key harus ditolak")
+
+            # 1. Request valid dengan key >= 32 karakter saat user_sfa_api_service aktif -> Berhasil HTTP 200
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', fallback_key)
             res = self.url_open('/api/v1/sfa/outlets', headers=headers)
             self.assertEqual(res.status_code, 200, "Fallback ke service_user harus menghasilkan HTTP 200")
             payload = res.json()
@@ -2075,10 +2084,11 @@ class TestSfaApi(HttpCase):
             self.assertEqual(payload_inactive.get('status'), 'error')
             self.assertEqual(payload_inactive.get('message'), "Unauthorized: Invalid or inactive API key")
         finally:
-            # Kembalikan state service_user dan parameter konfigurasi sistem
+            # Kembalikan state service_user dan parameter konfigurasi sistem ke kondisi aman
             service_user.sudo().write({'active': True})
-            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', self.valid_token)
-            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(self.sfa_manager.id))
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'False')
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_key', False)
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', False)
 
     def test_38_haversine_antipodal_coordinates_no_domain_error(self):
         """Memverifikasi perbaikan ValueError: math domain error pada kalkulasi Haversine:
@@ -2437,12 +2447,17 @@ class TestSfaApi(HttpCase):
                 self.assertEqual(res_b.headers.get('X-RateLimit-Limit'), '60')
                 self.assertEqual(res_b.headers.get('X-RateLimit-Remaining'), '59')
 
-                # CF-Connecting-IP diprioritaskan di atas X-Forwarded-For yang sudah penuh
+                # Tanpa trust_cf_connecting_ip=True, CF-Connecting-IP diabaikan dan tetap memakai X-Forwarded-For (429)
                 headers_cf_c = {
                     'X-IBNS-KEY': self.valid_token,
                     'CF-Connecting-IP': '192.0.2.55',
                     'X-Forwarded-For': '203.0.113.10, 10.0.0.1',
                 }
+                res_cf_untrusted = self.url_open(self.endpoint, headers=headers_cf_c)
+                self.assertEqual(res_cf_untrusted.status_code, 429, "CF-Connecting-IP tidak boleh dipercaya tanpa konfigurasi Cloudflare")
+
+                # Saat trust_cf_connecting_ip=True diaktifkan, CF-Connecting-IP dari proxy tepercaya diprioritaskan
+                self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.trust_cf_connecting_ip', 'True')
                 res_cf = self.url_open(self.endpoint, headers=headers_cf_c)
                 self.assertEqual(res_cf.status_code, 200)
                 self.assertEqual(res_cf.headers.get('X-RateLimit-Limit'), '60')
@@ -2465,6 +2480,7 @@ class TestSfaApi(HttpCase):
                 self.assertEqual(res_spoof_1.headers.get('X-RateLimit-Remaining'), '59')
                 self.assertEqual(res_spoof_2.headers.get('X-RateLimit-Remaining'), '58')
         finally:
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.trust_cf_connecting_ip', 'False')
             _rate_limit_records.clear()
 
 

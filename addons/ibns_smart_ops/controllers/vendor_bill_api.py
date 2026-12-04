@@ -1,10 +1,13 @@
 # -*- coding: utf-8 -*-
 import logging
 import math
+import re
 import psycopg2
-from markupsafe import Markup, escape
+try:
+    from markupsafe import Markup, escape
+except ImportError:
+    from odoo.tools import Markup, html_escape as escape
 from odoo import http, fields
-from odoo.http import request
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tools import float_compare
 from .sfa_api import (
@@ -17,25 +20,53 @@ from .sfa_api import (
 )
 
 _logger = logging.getLogger(__name__)
+_ISO_DATE_RE = re.compile(r'^\d{4}-\d{2}-\d{2}$')
 
 
 class VendorBillApiController(SfaApiController):
+
+    def _parse_iso_date(self, raw_value, field_name):
+        """Memvalidasi string tanggal berformat ketat YYYY-MM-DD dan valid di kalender."""
+        if raw_value is None:
+            return ''
+        if not isinstance(raw_value, str):
+            raise ValueError(f"{field_name} must be a date string (YYYY-MM-DD)")
+        cleaned = raw_value.strip()
+        if not cleaned:
+            return ''
+        if len(cleaned) > 32 or not _ISO_DATE_RE.match(cleaned):
+            raise ValueError(f"{field_name} must be a date string (YYYY-MM-DD)")
+        fields.Date.from_string(cleaned)
+        return cleaned
 
     def _escape_ilike_pattern(self, value):
         """Melakukan escape karakter wildcard SQL LIKE (\\, %, _) untuk pencocokan =ilike eksak."""
         return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
     def _find_vendor_partner(self, user_env, vendor_name):
-        """Mencari partner supplier secara exact case-insensitive dalam cakupan perusahaan aktif."""
+        """Mencari partner supplier secara exact case-insensitive dalam cakupan perusahaan aktif.
+        Urutan prioritas: partner milik company aktif dulu (di PostgreSQL ORDER BY company_id ASC
+        menempatkan NULL/False di urutan akhir), lalu supplier_rank tertinggi agar vendor terpilih
+        mendahului customer bernama sama, dan id terkecil sebagai pemecah seri.
+        """
         escaped_name = self._escape_ilike_pattern(vendor_name)
         return user_env['res.partner'].search([
             ('name', '=ilike', escaped_name),
             '|',
             ('company_id', '=', False),
             ('company_id', '=', user_env.company.id),
-        ], order='company_id asc, id asc', limit=1)
+        ], order='company_id asc, supplier_rank desc, id asc', limit=1)
 
-    def _is_vendor_bill_idempotent_matching(self, existing_move, company_id, partner=None, invoice_number=None, invoice_lines=None):
+    def _is_vendor_bill_idempotent_matching(
+        self,
+        existing_move,
+        company_id,
+        partner=None,
+        invoice_number=None,
+        invoice_lines=None,
+        invoice_date=None,
+        due_date=None,
+    ):
         """Memvalidasi kesesuaian parameter payload request dengan draft vendor bill yang sudah ada."""
         if existing_move.move_type != 'in_invoice' or existing_move.company_id.id != company_id:
             return False
@@ -43,18 +74,33 @@ class VendorBillApiController(SfaApiController):
             return False
         if invoice_number is not None and (existing_move.ref or '') != invoice_number:
             return False
+        if invoice_date and str(existing_move.invoice_date or '') != invoice_date:
+            return False
+        if due_date and str(existing_move.invoice_date_due or '') != due_date:
+            return False
         if invoice_lines is not None:
-            existing_lines = existing_move.invoice_line_ids
+            existing_lines = existing_move.invoice_line_ids.sorted('id')
             if len(existing_lines) != len(invoice_lines):
                 return False
             for existing_line, (_, _, req_vals) in zip(existing_lines, invoice_lines):
+                if (existing_line.name or '') != req_vals['name']:
+                    return False
                 if float_compare(existing_line.quantity, req_vals['quantity'], precision_digits=4) != 0:
                     return False
                 if float_compare(existing_line.price_unit, req_vals['price_unit'], precision_digits=4) != 0:
                     return False
         return True
 
-    def _lookup_vendor_bill_idempotency_replay(self, user_env, idempotency_key, partner=None, invoice_number=None, invoice_lines=None):
+    def _lookup_vendor_bill_idempotency_replay(
+        self,
+        user_env,
+        idempotency_key,
+        partner=None,
+        invoice_number=None,
+        invoice_lines=None,
+        invoice_date=None,
+        due_date=None,
+    ):
         """Mencari draft vendor bill yang sudah ada untuk idempotency_key dan mengembalikan (payload, status) atau None."""
         existing_move = user_env['account.move'].search([
             ('sfa_idempotency_key', '=', idempotency_key),
@@ -69,6 +115,8 @@ class VendorBillApiController(SfaApiController):
             partner=partner,
             invoice_number=invoice_number,
             invoice_lines=invoice_lines,
+            invoice_date=invoice_date,
+            due_date=due_date,
         ):
             return {"status": "error", "message": "Idempotency key already used with different request parameters"}, 409
         return {
@@ -105,6 +153,8 @@ class VendorBillApiController(SfaApiController):
 
         partner = None
         invoice_number = ''
+        invoice_date = ''
+        due_date = ''
         invoice_lines = None
 
         try:
@@ -133,23 +183,8 @@ class VendorBillApiController(SfaApiController):
                 raise ValueError(f"invoice_number exceeds maximum length of {MAX_INVOICE_NUMBER_LENGTH} characters")
             invoice_number = raw_invoice_number.strip()
 
-            raw_invoice_date = payload.get('invoice_date')
-            if raw_invoice_date is not None and not isinstance(raw_invoice_date, str):
-                raise ValueError("invoice_date must be a date string (YYYY-MM-DD)")
-            invoice_date = raw_invoice_date.strip() if isinstance(raw_invoice_date, str) else ''
-            if invoice_date:
-                if len(invoice_date) > 32:
-                    raise ValueError("invoice_date exceeds maximum length")
-                fields.Date.from_string(invoice_date)
-
-            raw_due_date = payload.get('due_date')
-            if raw_due_date is not None and not isinstance(raw_due_date, str):
-                raise ValueError("due_date must be a date string (YYYY-MM-DD)")
-            due_date = raw_due_date.strip() if isinstance(raw_due_date, str) else ''
-            if due_date:
-                if len(due_date) > 32:
-                    raise ValueError("due_date exceeds maximum length")
-                fields.Date.from_string(due_date)
+            invoice_date = self._parse_iso_date(payload.get('invoice_date'), 'invoice_date')
+            due_date = self._parse_iso_date(payload.get('due_date'), 'due_date')
 
             if 'items' in payload and payload.get('items') is not None:
                 items = payload.get('items')
@@ -228,6 +263,8 @@ class VendorBillApiController(SfaApiController):
                     partner=partner if partner else None,
                     invoice_number=invoice_number,
                     invoice_lines=invoice_lines,
+                    invoice_date=invoice_date or None,
+                    due_date=due_date or None,
                 )
                 if replay_res is not None:
                     replay_payload, replay_status = replay_res
@@ -304,6 +341,8 @@ class VendorBillApiController(SfaApiController):
                         partner=resolved_partner if resolved_partner else None,
                         invoice_number=invoice_number,
                         invoice_lines=invoice_lines,
+                        invoice_date=invoice_date or None,
+                        due_date=due_date or None,
                     )
                     if replay_res is not None:
                         replay_payload, replay_status = replay_res
@@ -361,6 +400,9 @@ class VendorBillApiController(SfaApiController):
                 return self._with_rate_limit_headers(company_error, rate_headers)
             bill = bill.with_env(user_env)
 
+            if bill.state != 'draft':
+                raise ValueError("Only draft vendor bills can be flagged for human approval")
+
             email_from = user.email_formatted or user.email or f'"{user.name}" <noreply@ibns.local>'
             author_id = user.partner_id.id if user.partner_id else False
 
@@ -403,7 +445,7 @@ class VendorBillApiController(SfaApiController):
         except psycopg2.IntegrityError:
             user_env.cr.rollback()
             return self._json_response(
-                {"status": "error", "message": "Idempotency key collision or database constraint violated"},
+                {"status": "error", "message": "Database constraint violated"},
                 status=409,
                 rate_headers=rate_headers,
             )

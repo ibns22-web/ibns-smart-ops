@@ -5,6 +5,8 @@ import uuid
 from collections import OrderedDict
 from unittest.mock import patch
 
+import psycopg2
+
 from odoo.tests import HttpCase, tagged
 from odoo.tools import config as odoo_config, mute_logger
 from odoo.addons.ibns_smart_ops.controllers import sfa_api as sfa_api_module
@@ -529,3 +531,237 @@ class TestSfaSecurityHardening(HttpCase):
             headers=self._auth_headers(),
         )
         self.assertEqual(res_long_reason.status_code, 400)
+
+    def test_cross_document_idempotency_replay_blocked(self):
+        """Memverifikasi isolasi idempotency lintas tipe dokumen (in_invoice vs out_invoice) dan detail replay vendor bill."""
+        # 1. Draft Vendor Bill (in_invoice) -> tidak boleh direplay oleh /api/v1/sfa/invoices (out_invoice)
+        cross_key_vb = f"cross_vb_{uuid.uuid4().hex}"
+        res_vb = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_number': 'INV-CROSS-01',
+                'invoice_date': '2026-12-01',
+                'due_date': '2026-12-30',
+                'items': [{'description': 'Jasa Angkut', 'quantity': 1, 'unit_price': 200000}],
+            }),
+            headers=self._auth_headers({'Idempotency-Key': cross_key_vb}),
+        )
+        self.assertEqual(res_vb.status_code, 201)
+
+        res_inv_cross = self.url_open(
+            '/api/v1/sfa/invoices',
+            data=json.dumps({'partner_id': self.vendor_a.id, 'amount': 200000.0}),
+            headers=self._auth_headers({'X-Idempotency-Key': cross_key_vb}),
+        )
+        self.assertEqual(res_inv_cross.status_code, 409)
+        self.assertIn('another document type', res_inv_cross.json().get('message', '').lower())
+
+        # 2. Replay vendor bill dengan description atau tanggal berbeda -> HTTP 409
+        res_vb_diff_desc = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_number': 'INV-CROSS-01',
+                'invoice_date': '2026-12-01',
+                'due_date': '2026-12-30',
+                'items': [{'description': 'Deskripsi Berbeda', 'quantity': 1, 'unit_price': 200000}],
+            }),
+            headers=self._auth_headers({'Idempotency-Key': cross_key_vb}),
+        )
+        self.assertEqual(res_vb_diff_desc.status_code, 409)
+
+        res_vb_diff_date = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_number': 'INV-CROSS-01',
+                'invoice_date': '2026-12-02',
+                'due_date': '2026-12-30',
+                'items': [{'description': 'Jasa Angkut', 'quantity': 1, 'unit_price': 200000}],
+            }),
+            headers=self._auth_headers({'Idempotency-Key': cross_key_vb}),
+        )
+        self.assertEqual(res_vb_diff_date.status_code, 409)
+
+        # 3. Customer Invoice (out_invoice) -> tidak boleh direplay oleh /api/v1/vendor-bills/draft
+        cross_key_inv = f"cross_inv_{uuid.uuid4().hex}"
+        res_inv = self.url_open(
+            '/api/v1/sfa/invoices',
+            data=json.dumps({'partner_id': self.outlet.id, 'amount': 150000.0}),
+            headers=self._auth_headers({'X-Idempotency-Key': cross_key_inv}),
+        )
+        self.assertEqual(res_inv.status_code, 201)
+
+        res_vb_cross = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'items': [{'description': 'Jasa', 'quantity': 1, 'unit_price': 150000}],
+            }),
+            headers=self._auth_headers({'Idempotency-Key': cross_key_inv}),
+        )
+        self.assertEqual(res_vb_cross.status_code, 409)
+        self.assertIn('another document type', res_vb_cross.json().get('message', '').lower())
+
+    def test_negative_sale_order_credit_note_rejected(self):
+        """Memverifikasi SO bertotal negatif yang menghasilkan out_refund ditolak HTTP 400 dan di-rollback."""
+        product = self.env['product.product'].create({
+            'name': 'Retur / Diskon Negatif',
+            'type': 'consu',
+            'invoice_policy': 'order',
+            'list_price': 100000.0,
+            'taxes_id': False,
+        })
+        neg_so = self.env['sale.order'].create({
+            'partner_id': self.outlet.id,
+            'company_id': self.company_a.id,
+            'order_line': [(0, 0, {
+                'product_id': product.id,
+                'product_uom_qty': 1.0,
+                'price_unit': -100000.0,
+                'tax_id': False,
+            })],
+        })
+        neg_so.action_confirm()
+
+        res = self.url_open(
+            '/api/v1/sfa/invoices',
+            data=json.dumps({'partner_id': self.outlet.id, 'sale_order_id': neg_so.id}),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res.status_code, 400)
+        self.assertIn('credit note', res.json().get('message', '').lower())
+        neg_so.invalidate_recordset()
+        self.assertFalse(neg_so.invoice_ids)
+
+    def test_strict_positive_integer_ids_reject_floats_and_non_positive(self):
+        """Memverifikasi ID float (12.9, 12.0, 0.5), <= 0, dan string non-integer ditolak HTTP 400."""
+        bad_ids = [12.9, 12.0, 0.5, 0, -1, '12.9', '-5', '0', '']
+        for bad_id in bad_ids:
+            res_visit = self.url_open(
+                '/api/v1/sfa/sync-visit',
+                data=json.dumps({'outlet_id': bad_id, 'notes': 'Float ID test'}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res_visit.status_code, 400, f"outlet_id {bad_id!r} harus ditolak 400")
+
+            res_partner = self.url_open(
+                '/api/v1/sfa/invoices',
+                data=json.dumps({'partner_id': bad_id, 'amount': 50000}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res_partner.status_code, 400, f"partner_id {bad_id!r} harus ditolak 400")
+
+            res_so = self.url_open(
+                '/api/v1/sfa/invoices',
+                data=json.dumps({'partner_id': self.outlet.id, 'sale_order_id': bad_id}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res_so.status_code, 400, f"sale_order_id {bad_id!r} harus ditolak 400")
+
+    def test_vendor_lookup_prioritizes_company_then_supplier_rank(self):
+        """Memverifikasi _find_vendor_partner memprioritaskan company aktif dulu lalu supplier_rank tertinggi."""
+        shared_name = f"PT Kembar Nusantara {uuid.uuid4().hex[:6]}"
+        customer_same_name = self.env['res.partner'].create({
+            'name': shared_name,
+            'customer_rank': 5,
+            'supplier_rank': 0,
+            'company_id': self.company_a.id,
+        })
+        vendor_same_name = self.env['res.partner'].create({
+            'name': shared_name,
+            'customer_rank': 0,
+            'supplier_rank': 1,
+            'company_id': self.company_a.id,
+        })
+        global_vendor = self.env['res.partner'].create({
+            'name': shared_name,
+            'customer_rank': 0,
+            'supplier_rank': 10,
+            'company_id': False,
+        })
+        self.assertLess(customer_same_name.id, vendor_same_name.id)
+
+        res = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': shared_name,
+                'items': [{'description': 'Pengadaan Barang', 'quantity': 1, 'unit_price': 125000}],
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res.status_code, 201)
+        bill = self.env['account.move'].browse(res.json()['vendor_bill_id'])
+        self.assertEqual(bill.partner_id.id, vendor_same_name.id)
+        self.assertNotEqual(bill.partner_id.id, customer_same_name.id)
+        self.assertNotEqual(bill.partner_id.id, global_vendor.id)
+
+    def test_vendor_bill_status_requires_draft_and_clean_integrity_error(self):
+        """Memverifikasi /status menolak bill non-draft (400), tanggal cacat (400), dan pesan IntegrityError bersih."""
+        # 1. Tanggal dengan trailing teks harus ditolak 400
+        res_bad_date = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_date': '2026-12-01garbage',
+                'items': [{'description': 'Barang', 'quantity': 1, 'unit_price': 50000}],
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_bad_date.status_code, 400)
+
+        # 2. Buat draft bill, uji IntegrityError pada /status lalu post bill dan pastikan /status menolak non-draft
+        res_draft = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_date': '2026-12-01',
+                'items': [{'description': 'Barang Uji Status', 'quantity': 1, 'unit_price': 80000}],
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_draft.status_code, 201)
+        bill = self.env['account.move'].browse(res_draft.json()['vendor_bill_id'])
+
+        with patch.object(
+            type(self.env['account.move']),
+            'message_post',
+            side_effect=psycopg2.IntegrityError('mocked constraint violation'),
+        ):
+            res_ie = self.url_open(
+                f'/api/v1/vendor-bills/{bill.id}/status',
+                data=json.dumps({'reason': 'Test constraint'}),
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(res_ie.status_code, 409)
+        self.assertEqual(res_ie.json().get('message'), 'Database constraint violated')
+
+        bill.action_post()
+        res_posted = self.url_open(
+            f'/api/v1/vendor-bills/{bill.id}/status',
+            data=json.dumps({'reason': 'Coba flag bill posted'}),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_posted.status_code, 400)
+        self.assertIn('draft', res_posted.json().get('message', '').lower())
+
+    def test_static_fallback_inactive_configured_user_fails_closed(self):
+        """Memverifikasi sfa_api_user_id nonaktif tidak fallback diam-diam ke user_sfa_api_service."""
+        inactive_user = self.env['res.users'].create({
+            'name': 'User Fallback Nonaktif',
+            'login': f'inactive_fb_{uuid.uuid4().hex[:8]}',
+            'email': 'inactive_fb@ibns.local',
+            'active': False,
+            'groups_id': [(6, 0, [self.env.ref('base.group_user').id, self.env.ref('ibns_smart_ops.group_sfa_user').id])],
+        })
+        fallback_secret = f"strict_fallback_secret_{uuid.uuid4().hex}"
+        try:
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'True')
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', str(inactive_user.id))
+            with patch.dict(os.environ, {'SFA_API_SECRET_KEY': fallback_secret}):
+                res = self.url_open('/api/v1/sfa/outlets', headers={'Authorization': f'Bearer {fallback_secret}'})
+            self.assertEqual(res.status_code, 401)
+        finally:
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'False')
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', False)

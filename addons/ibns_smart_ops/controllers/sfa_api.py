@@ -365,6 +365,62 @@ class SfaApiController(http.Controller):
             return None
         return data
 
+    def _parse_positive_int_id(self, raw_value, field_name, required=False):
+        """Memvalidasi ID record sebagai integer positif ketat (menolak bool, float, <= 0, dan digit non-ASCII).
+        Mengembalikan tuple (int_id_or_None, error_response_or_None).
+        """
+        if raw_value is None:
+            if required:
+                return None, self._json_response(
+                    {"status": "error", "message": f"{field_name} is required"},
+                    status=400,
+                )
+            return None, None
+
+        if isinstance(raw_value, bool):
+            return None, self._json_response(
+                {"status": "error", "message": f"Invalid {field_name} format"},
+                status=400,
+            )
+
+        if isinstance(raw_value, int):
+            if raw_value <= 0:
+                return None, self._json_response(
+                    {"status": "error", "message": f"Invalid {field_name} format"},
+                    status=400,
+                )
+            return raw_value, None
+
+        if isinstance(raw_value, str):
+            cleaned = raw_value.strip()
+            if not cleaned:
+                if required:
+                    return None, self._json_response(
+                        {"status": "error", "message": f"{field_name} is required"},
+                        status=400,
+                    )
+                return None, self._json_response(
+                    {"status": "error", "message": f"Invalid {field_name} format"},
+                    status=400,
+                )
+            if not (cleaned.isascii() and cleaned.isdigit()):
+                return None, self._json_response(
+                    {"status": "error", "message": f"Invalid {field_name} format"},
+                    status=400,
+                )
+            parsed = int(cleaned)
+            if parsed <= 0:
+                return None, self._json_response(
+                    {"status": "error", "message": f"Invalid {field_name} format"},
+                    status=400,
+                )
+            return parsed, None
+
+        return None, self._json_response(
+            {"status": "error", "message": f"Invalid {field_name} format"},
+            status=400,
+        )
+
     def _parse_json_payload(self):
         """Mem-parsing body request JSON secara aman dan eksplisit dengan batas ukuran payload.
         Mengembalikan tuple (payload_dict, error_response).
@@ -513,12 +569,13 @@ class SfaApiController(http.Controller):
 
                 if is_valid_sys_key:
                     user_id_param = request.env['ir.config_parameter'].sudo().get_param('ibns_smart_ops.sfa_api_user_id')
-                    if user_id_param and user_id_param.isdigit():
-                        sys_user = request.env['res.users'].sudo().browse(int(user_id_param))
-                        if sys_user.exists() and sys_user.active:
-                            authenticated_user = sys_user
-
-                    if not authenticated_user:
+                    configured_uid_str = str(user_id_param).strip() if user_id_param not in (None, False) else ''
+                    if configured_uid_str:
+                        if configured_uid_str.isascii() and configured_uid_str.isdigit():
+                            sys_user = request.env['res.users'].sudo().browse(int(configured_uid_str))
+                            if sys_user.exists() and sys_user.active:
+                                authenticated_user = sys_user
+                    else:
                         service_user = request.env(su=True).ref('ibns_smart_ops.user_sfa_api_service', raise_if_not_found=False)
                         if service_user and service_user.exists() and service_user.active:
                             authenticated_user = service_user
@@ -588,8 +645,14 @@ class SfaApiController(http.Controller):
                     status=400
                 )
             try:
+                if not (cid_str.isascii() and cid_str.isdigit()):
+                    return None, explicit_company, Response(
+                        json.dumps({"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}),
+                        content_type="application/json;charset=utf-8",
+                        status=400
+                    )
                 cid = int(cid_str)
-                if cid <= 0 or not cid_str.isdigit():
+                if cid <= 0:
                     return None, explicit_company, Response(
                         json.dumps({"status": "error", "message": "Invalid X-Company-Id header: must be a positive integer"}),
                         content_type="application/json;charset=utf-8",
@@ -655,9 +718,12 @@ class SfaApiController(http.Controller):
         return user_env, None
 
     def _is_idempotent_payload_matching(self, existing_move, partner, target_company, sale_order=None, amount=None):
-        """Memvalidasi kesesuaian parameter payload request dengan faktur (account.move) yang sudah ada
-        untuk mencegah penggunaan ulang Idempotency Key dengan parameter berbeda (HTTP 409).
+        """Memvalidasi kesesuaian tipe dokumen dan parameter payload request dengan faktur
+        (account.move) yang sudah ada untuk mencegah replay lintas tipe dokumen atau parameter berbeda (HTTP 409).
         """
+        if existing_move.move_type != 'out_invoice':
+            return False
+
         if existing_move.company_id.id != target_company.id:
             return False
 
@@ -732,13 +798,16 @@ class SfaApiController(http.Controller):
                 domain.append(('outlet_zone', '=', kwargs.get('outlet_zone')))
 
             total_count = user_env['res.partner'].search_count(domain)
-            outlets_raw = user_env['res.partner'].search_read(
-                domain,
-                ['id', 'name', 'street', 'city', 'partner_latitude', 'partner_longitude', 'outlet_zone', 'geofence_radius_meters'],
-                limit=limit,
-                offset=offset,
-                order='id asc'
-            )
+            if offset >= total_count:
+                outlets_raw = []
+            else:
+                outlets_raw = user_env['res.partner'].search_read(
+                    domain,
+                    ['id', 'name', 'street', 'city', 'partner_latitude', 'partner_longitude', 'outlet_zone', 'geofence_radius_meters'],
+                    limit=limit,
+                    offset=offset,
+                    order='id asc'
+                )
             outlets_sanitized = self._sanitize_record(outlets_raw)
 
             data = {
@@ -791,27 +860,16 @@ class SfaApiController(http.Controller):
         if json_error:
             return json_error
 
-        outlet_id = payload.get('outlet_id')
-        if not outlet_id:
-            return Response(
-                json.dumps({"status": "error", "message": "outlet_id is required"}),
-                content_type="application/json;charset=utf-8",
-                status=400
-            )
-
-        if isinstance(outlet_id, bool):
-            return Response(
-                json.dumps({"status": "error", "message": "Invalid outlet_id format"}),
-                content_type="application/json;charset=utf-8",
-                status=400
-            )
+        outlet_id, outlet_err = self._parse_positive_int_id(payload.get('outlet_id'), 'outlet_id', required=True)
+        if outlet_err:
+            return outlet_err
 
         user_env, explicit_company, env_error = self._get_user_env(user)
         if env_error:
             return env_error
 
         try:
-            partner = user_env['res.partner'].browse(int(outlet_id))
+            partner = user_env['res.partner'].browse(outlet_id)
             if not partner.exists() or not partner.active:
                 return Response(
                     json.dumps({"status": "error", "message": "Outlet not found or archived"}),
@@ -822,12 +880,6 @@ class SfaApiController(http.Controller):
             if company_error:
                 return company_error
             partner = partner.with_env(user_env)
-        except (ValueError, TypeError):
-            return Response(
-                json.dumps({"status": "error", "message": "Invalid outlet_id format"}),
-                content_type="application/json;charset=utf-8",
-                status=400
-            )
         except AccessError as ae:
             _logger.warning("AccessError browsing partner %s by user %s: %s", outlet_id, user.login, str(ae))
             return Response(
@@ -948,6 +1000,10 @@ class SfaApiController(http.Controller):
                 content_type="application/json;charset=utf-8",
                 status=403
             )
+        except (UserError, ValidationError) as ue:
+            user_env.cr.rollback()
+            _logger.warning("Validation error logging visit by user %s: %s", user.login, str(ue))
+            return self._json_response({"status": "error", "message": str(ue)}, status=400)
         except Exception as e:
             user_env.cr.rollback()
             _logger.exception("Unexpected error logging visit to chatter: %s", str(e))
@@ -986,6 +1042,12 @@ class SfaApiController(http.Controller):
         if not existing_move:
             return None
 
+        if existing_move.move_type != 'out_invoice':
+            return self._json_response(
+                {"status": "error", "message": "Idempotency key already used for another document type"},
+                status=409,
+            )
+
         if not self._is_idempotent_payload_matching(existing_move, partner, target_company, sale_order=sale_order, amount=amount):
             return self._json_response(
                 {"status": "error", "message": "Idempotency key already used with different request parameters"},
@@ -1016,21 +1078,13 @@ class SfaApiController(http.Controller):
         if json_error:
             return json_error
 
-        partner_id = payload.get('partner_id')
-        if not partner_id:
-            return self._json_response({"status": "error", "message": "partner_id is required"}, status=400)
+        partner_id, partner_err = self._parse_positive_int_id(payload.get('partner_id'), 'partner_id', required=True)
+        if partner_err:
+            return partner_err
 
-        if isinstance(partner_id, bool):
-            return self._json_response({"status": "error", "message": "Invalid partner_id format"}, status=400)
-
-        sale_order_id = payload.get('sale_order_id')
-        if sale_order_id is not None:
-            if isinstance(sale_order_id, bool):
-                return self._json_response({"status": "error", "message": "Invalid sale_order_id format"}, status=400)
-            try:
-                sale_order_id = int(sale_order_id)
-            except (ValueError, TypeError):
-                return self._json_response({"status": "error", "message": "Invalid sale_order_id format"}, status=400)
+        sale_order_id, so_err = self._parse_positive_int_id(payload.get('sale_order_id'), 'sale_order_id', required=False)
+        if so_err:
+            return so_err
 
         raw_amount = payload.get('amount')
         amount = None
@@ -1074,15 +1128,13 @@ class SfaApiController(http.Controller):
             return env_error
 
         try:
-            partner = user_env['res.partner'].browse(int(partner_id))
+            partner = user_env['res.partner'].browse(partner_id)
             if not partner.exists() or not partner.active:
                 return self._json_response({"status": "error", "message": "Active partner not found"}, status=400)
             user_env, company_error = self._resolve_record_company(user, user_env, explicit_company, partner, "partner")
             if company_error:
                 return company_error
             partner = partner.with_env(user_env)
-        except (ValueError, TypeError):
-            return self._json_response({"status": "error", "message": "Invalid partner_id format"}, status=400)
         except AccessError as ae:
             _logger.warning("AccessError browsing partner %s by user %s: %s", partner_id, user.login, str(ae))
             return self._json_response(
@@ -1170,6 +1222,15 @@ class SfaApiController(http.Controller):
                         status=400,
                     )
                 move = invoices[0]
+                if move.move_type != 'out_invoice':
+                    user_env.cr.rollback()
+                    return self._json_response(
+                        {
+                            "status": "error",
+                            "message": "Credit note / refund sale orders are not supported by the SFA invoice endpoint"
+                        },
+                        status=400,
+                    )
                 if idempotency_key:
                     move.sfa_idempotency_key = idempotency_key
                 move.action_post()

@@ -635,6 +635,22 @@ class TestSfaSecurityHardening(HttpCase):
         neg_so.invalidate_recordset()
         self.assertFalse(neg_so.invoice_ids)
 
+        # Verifikasi guard eksplisit move.move_type != 'out_invoice' saat _create_invoices mengembalikan out_refund
+        dummy_refund = self.env['account.move'].create({
+            'move_type': 'out_refund',
+            'partner_id': self.outlet.id,
+            'company_id': self.company_a.id,
+            'invoice_line_ids': [(0, 0, {'name': 'Mock Refund Line', 'price_unit': 50000.0})],
+        })
+        with patch.object(type(self.env['sale.order']), '_create_invoices', return_value=dummy_refund):
+            res_refund = self.url_open(
+                '/api/v1/sfa/invoices',
+                data=json.dumps({'partner_id': self.outlet.id, 'sale_order_id': neg_so.id}),
+                headers=self._auth_headers(),
+            )
+        self.assertEqual(res_refund.status_code, 400)
+        self.assertIn('not supported', res_refund.json().get('message', '').lower())
+
     def test_strict_positive_integer_ids_reject_floats_and_non_positive(self):
         """Memverifikasi ID float (12.9, 12.0, 0.5), <= 0, dan string non-integer ditolak HTTP 400."""
         bad_ids = [12.9, 12.0, 0.5, 0, -1, '12.9', '-5', '0', '']
@@ -752,9 +768,9 @@ class TestSfaSecurityHardening(HttpCase):
             'name': 'User Fallback Nonaktif',
             'login': f'inactive_fb_{uuid.uuid4().hex[:8]}',
             'email': 'inactive_fb@ibns.local',
-            'active': False,
             'groups_id': [(6, 0, [self.env.ref('base.group_user').id, self.env.ref('ibns_smart_ops.group_sfa_user').id])],
         })
+        inactive_user.write({'active': False})
         fallback_secret = f"strict_fallback_secret_{uuid.uuid4().hex}"
         try:
             self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'True')

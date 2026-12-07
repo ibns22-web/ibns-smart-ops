@@ -110,11 +110,13 @@ Semua endpoint didekorasi dengan `save_session=False`, memastikan Odoo tidak mem
 
 ### Hak Akses Grup Pengguna
 - **`ibns_smart_ops.group_sfa_user` (Driver / Sales Lapangan)**:
-  - Membaca daftar outlet dan melihat rute pengiriman yang ditugaskan ke akunnya melalui isolasi berbasis relasi kunci asing `driver_id = user.id` (`Many2one('res.users')`).
-  - Mengirimkan catatan check-in ke chatter partner.
-  - **Dilarang keras menghapus data (`perm_unlink = 0`) dan dilarang membuat faktur**. Request ke endpoint faktur otomatis ditolak dengan **HTTP 403 Forbidden**.
+  - Dapat membaca data outlet dan partner dalam company (`perm_read = 1`), melihat rute pengiriman via `driver_id = user.id`, serta mencatat check-in (`POST /api/v1/sfa/sync-visit`) khusus pada outlet pelanggan terdaftar (`customer_rank > 0`). Validasi controller dan `ir.rule` (`rule_res_partner_sfa_user_write`) memblokir penulisan ke partner non-customer (`customer_rank = 0`).
+  - **Dilarang menghapus data (`perm_unlink = 0`) dan dilarang membuat faktur** (ditolak dengan **HTTP 403 Forbidden**).
+- **`ibns_smart_ops.group_sfa_api_service` (Akun Layanan Teknis `user_sfa_api_service`)**:
+  - Grup *least-privilege* yang mewarisi `group_sfa_user` dengan izin baca/buat/ubah seperlunya dan **tanpa izin hapus (`perm_unlink = 0`** pada `res.partner`, `stock.picking`, `stock.move`, `stock.picking.type`, `stock.location`, serta `account.move`).
+  - Melayani endpoint `GET /api/v1/sfa/outlets`, `POST /api/v1/sfa/sync-visit`, `POST /api/v1/vendor-bills/draft`, dan `POST/PATCH /api/v1/vendor-bills/<id>/status`. Karena inti Odoo (`account.move._post()`) mewajibkan `account.group_account_invoice` (yang membawa `perm_unlink = 1` pada `account.move`), endpoint `POST /api/v1/sfa/invoices` memerlukan pengguna yang memiliki `account.group_account_invoice` (seperti `group_sfa_manager` atau user akuntansi/billing).
 - **`ibns_smart_ops.group_sfa_manager` (Manajer Operasional & Logistik)**:
-  - Akses penuh untuk penjadwalan rute, pembuatan faktur penjualan, dan pengaturan sistem.
+  - Mewarisi `group_sfa_user`, `stock.group_stock_user`, dan `account.group_account_invoice` untuk penjadwalan rute, pembuatan faktur (`POST /api/v1/sfa/invoices`), dan konfigurasi sistem modul.
 
 ### Audit Trail (Atribusi Pengguna Riil)
 Setiap check-in dan pembuatan invoice tercatat atas nama pengguna Odoo (`res.users`) yang memiliki API key tersebut, menghasilkan jejak audit yang dapat dipertanggungjawabkan pada chatter mail Odoo.
@@ -243,7 +245,7 @@ Mendukung **2 Mode Operasi**:
 #### Spesifikasi Parameter Payload (JSON Body)
 - `partner_id` *(integer, wajib)*: ID pelanggan Odoo (`res.partner`). Tipe boolean ditolak (HTTP 400).
 - `sale_order_id` *(integer, opsional)*: ID Sales Order Odoo (`sale.order`). Tipe boolean ditolak (HTTP 400). Wajib merupakan order milik `partner_id` terkait.
-- `amount` *(float, wajib jika `sale_order_id` tidak dikirim)*: Nominal tagihan bersih. Wajib berupa angka finite lebih besar dari 0 ($\text{amount} > 0$). Nilai `NaN`, `inf`, `-inf`, atau $\le 0$ ditolak (HTTP 400). Jika `sale_order_id` diisi, `amount` bersifat opsional karena nilai total dihitung langsung dari baris pesanan penjualan.
+- `amount` *(float, wajib jika `sale_order_id` tidak dikirim)*: Nominal tagihan bersih. Wajib berupa angka finite pada rentang $0 < \text{amount} \le 1\text{e}12$. Nilai `NaN`, `inf`, `-inf`, boolean, $\le 0$, nilai $> 1\text{e}12$, serta input penyebab `OverflowError` (mis. `1e308`) ditolak dengan **HTTP 400**. Jika `sale_order_id` diisi, `amount` bersifat opsional karena total dihitung dari baris pesanan penjualan.
 - `description` *(string, opsional)*: Deskripsi baris tagihan pada mode ringkas (default: `"SFA Field Invoice"`).
 - `idempotency_key` *(string, opsional)*: Alternatif penyertaan kunci idempotensi via body JSON jika klien tidak dapat mengirim custom header HTTP.
 
@@ -372,14 +374,16 @@ Membuat Draft Vendor Bill (`account.move`, `move_type='in_invoice'`) dalam statu
 - `X-Company-Id: <COMPANY_ID>` *(opsional; pemilih konteks multi-perusahaan)*
 
 #### Spesifikasi Payload Request (JSON Body)
-- `vendor_name` *(string, wajib; alias `supplier`)*: Nama supplier. Dicari secara *case-insensitive* (`ilike`) pada `res.partner` dalam cakupan `[False, user_env.company.id]`; jika belum tersedia, sistem otomatis membuat partner supplier baru (`supplier_rank=1`).
+- `vendor_name` *(string, wajib; alias `supplier`)*: Nama supplier. Dicari secara *exact case-insensitive* (`=ilike`, dengan escape karakter wildcard `\`, `%`, `_`) pada `res.partner` yang memiliki `supplier_rank > 0` dalam cakupan `[False, user_env.company.id]` (memprioritaskan partner milik company aktif). Partner customer murni (`supplier_rank = 0`) tidak akan terpilih.
+- `auto_create_vendor` *(boolean, opsional; default `false`)*: Harus diisi `true` secara eksplisit untuk membuat partner supplier baru (`supplier_rank = 1`, terikat ke `user_env.company.id`) apabila belum ditemukan; jika `false`, ketidakhadiran supplier ditolak **HTTP 400**.
 - `invoice_number` *(string, opsional)*: Nomor referensi faktur supplier yang disimpan pada `account.move.ref`.
-- `invoice_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal faktur yang divalidasi dengan `fields.Date.from_string()`. Jika dikosongkan, otomatis menggunakan tanggal konteks hari ini.
-- `due_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal jatuh tempo pembayaran (`invoice_date_due`) yang divalidasi dengan `fields.Date.from_string()`.
-- `items` *(array of objects, opsional; alias `lines`)*: Daftar baris item faktur:
-  - `description` *(string, opsional; alias `name`, default `"Item Supplier"`)*
-  - `quantity` *(number, opsional; default `1.0`, harus bernilai finite, tipe boolean ditolak)*
-  - `unit_price` *(number, opsional; alias `price_unit`, default `0.0`, harus bernilai finite, tipe boolean ditolak)*
+- `invoice_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal faktur yang divalidasi ketat dengan `^\d{4}-\d{2}-\d{2}$` dan `fields.Date.from_string()`. Jika dikosongkan, otomatis menggunakan tanggal konteks hari ini.
+- `due_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal jatuh tempo pembayaran (`invoice_date_due`) yang divalidasi ketat dengan `^\d{4}-\d{2}-\d{2}$` dan `fields.Date.from_string()`.
+- `items` *(array of objects, wajib; alias `lines`, 1–500 item)*: Daftar baris item faktur:
+  - `description` *(string, opsional; alias `name`, default `"Item Supplier"`, maks. 500 karakter)*
+  - `quantity` *(number, opsional; default `1.0`, finite, $0 < \text{quantity} \le 1\text{e}9$, boolean ditolak)*
+  - `unit_price` *(number, opsional; alias `price_unit`, default `0.0`, finite, $0 \le \text{unit\_price} \le 1\text{e}12$, boolean ditolak; subtotal baris dan total bill juga wajib $\le 1\text{e}12$)*
+- **Fingerprint Idempotency (`sfa_idempotency_hash`)**: Bila `Idempotency-Key` / `X-Idempotency-Key` dikirim, hash SHA-256 kanonik atas parameter input (termasuk ada/tidaknya `invoice_date` dan `due_date`) disimpan di `account.move.sfa_idempotency_hash`. Retry sah tanpa tanggal tetap mengembalikan **HTTP 200** (`idempotent_replay: true`) walau Odoo mengisi default date/payment term, sedangkan perbedaan parameter (termasuk menambah atau menghilangkan `invoice_date` / `due_date` pada replay) ditolak **HTTP 409 Conflict**.
 
 #### Contoh Request (cURL)
 ```bash
@@ -431,14 +435,17 @@ Apabila `Idempotency-Key` / `X-Idempotency-Key` yang sama dikirim ulang untuk `i
 
 ### 5. POST / PATCH `/api/v1/vendor-bills/<int:bill_id>/status`
 
-Mengeskalasi Draft Vendor Bill yang sudah ada untuk ditinjau secara manual oleh tim keuangan dengan mencatat log `[NEED_HUMAN_APPROVAL]` pada *chatter* (`message_post`) serta menjadwalkan aktivitas tindak lanjut (`mail.mail_activity_data_todo`) yang ditugaskan kepada pengguna terautentikasi.
+Mengeskalasi Draft Vendor Bill yang masih berstatus **draft** untuk ditinjau manual oleh tim keuangan dengan mencatat `[NEED_HUMAN_APPROVAL]` pada *chatter* (`message_post`) dan menjadwalkan aktivitas To-Do (`mail.mail_activity_data_todo`) kepada reviewer manusia yang valid.
+
+- **Konkurensi & Idempotency Retry**: Dilindungi lock transaksi PostgreSQL `pg_advisory_xact_lock` berbasis `bill_id`. Jika sudah ada aktivitas terbuka dengan awalan `NEED_HUMAN_APPROVAL`, pemanggilan ulang mengembalikan **HTTP 200 OK** dengan `"idempotent_replay": true` tanpa menggandakan aktivitas maupun pesan chatter.
+- **Penentuan Reviewer Manusia**: Membaca parameter global `ibns_smart_ops.approval_reviewer_user_id`; jika kosong, memilih user internal aktif di `ibns_smart_ops.group_sfa_manager` atau `account.group_account_manager` yang memiliki akses ke company bill terkait serta selalu mengecualikan `user_sfa_api_service`. Menolak bersih (**HTTP 400**) jika tidak ada reviewer manusia yang valid atau konfigurasi menunjuk user tidak sah/lintas company.
 
 #### Header
 - `Authorization: Bearer <YOUR_SFA_API_KEY>` *(wajib; juga mendukung `X-IBNS-KEY`)*
 - `Content-Type: application/json` *(wajib)*
 
 #### Spesifikasi Payload Request (JSON Body)
-- `reason` *(string, opsional)*: Penjelasan selisih atau alasan penahanan yang ditampilkan pada *chatter* dan catatan aktivitas To-Do (di-escape terhadap HTML via `markupsafe.escape()`). Nilai default: `"Selisih data terdeteksi oleh AI Reconciler"` jika dikosongkan.
+- `reason` *(string, opsional; maks. 2000 karakter)*: Penjelasan selisih atau alasan penahanan yang ditampilkan pada *chatter* dan catatan aktivitas To-Do (di-escape terhadap HTML via `markupsafe.escape()`). Nilai default: `"Selisih data terdeteksi oleh AI Reconciler"` jika dikosongkan.
 
 #### Contoh Request (cURL)
 ```bash
@@ -455,7 +462,9 @@ curl -X PATCH "http://localhost:8069/api/v1/vendor-bills/101/status" \
 {
   "status": "success",
   "vendor_bill_id": 101,
-  "approval_status": "NEED_HUMAN_APPROVAL"
+  "approval_status": "NEED_HUMAN_APPROVAL",
+  "idempotent_replay": false,
+  "assigned_to_user_id": 2
 }
 ```
 
@@ -558,7 +567,10 @@ Jika ingin mengintegrasikan sistem backend tanpa bergantung pada profil pengguna
 
 ## 🧪 Panduan Menjalankan Automated Test Suite
 
-Modul ini dilengkapi dengan **42 integration test suite** yang berjalan otomatis pada framework Odoo `HttpCase` ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
+Modul ini (`18.0.1.0.1`) dilengkapi **65 post-install `HttpCase` test** (**71 test** total tercatat oleh test runner Odoo, `0 failed, 0 errors`) pada tiga file pengujian:
+- [test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py) (42 test: endpoint SFA inti, autentikasi, RBAC, geofencing, idempotency, multi-company, rate guard)
+- [test_security_hardening.py](addons/ibns_smart_ops/tests/test_security_hardening.py) (18 test: hardening proxy IP, LRU eviction, vendor bill hardening, SHA-256 date-aware idempotency, penugasan reviewer, least-privilege service account, batas angka ekstrem)
+- [test_audit_poc.py](addons/ibns_smart_ops/tests/test_audit_poc.py) (5 test regresi PoC untuk check-in non-customer, lookup customer murni pada vendor bill, replay idempotency tanpa `invoice_date`, deduplikasi/penugasan `/status`, serta penolakan `1e300`/`1e308`)
 
 ### 1. Perintah Menjalankan Seluruh Test
 Jalankan perintah berikut di terminal:
@@ -636,20 +648,25 @@ addons/ibns_smart_ops/
 ├── __manifest__.py              # Metadata modul, dependensi, deklarasi security & view
 ├── controllers/
 │   ├── __init__.py
-│   ├── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter
-│   └── vendor_bill_api.py       # Vendor Bill REST API: Pembuatan Draft in_invoice & eskalasi NEED_HUMAN_APPROVAL
+│   ├── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter, batas nominal
+│   └── vendor_bill_api.py       # Vendor Bill REST API: Draft in_invoice, idempotency SHA-256, advisory lock & eskalasi reviewer manusia
+├── migrations/
+│   └── 18.0.1.0.1/
+│       └── post-migrate.py      # Migrasi user_sfa_api_service ke grup least-privilege group_sfa_api_service
 ├── models/
 │   ├── __init__.py
 │   ├── partner_tms.py           # Inherit res.partner: GPS, radius geofence, OSM preview iframe
 │   ├── tms_route.py             # Inherit stock.picking: status rute & audit Delivered vs Invoiced
-│   ├── account_move.py          # Inherit account.move: sfa_idempotency_key dengan PostgreSQL UNIQUE constraint
-│   └── res_config_settings.py   # Konfigurasi token & user integrasi di Odoo Settings
+│   ├── account_move.py          # Inherit account.move: sfa_idempotency_key (UNIQUE) & sfa_idempotency_hash (SHA-256)
+│   └── res_config_settings.py   # Konfigurasi token, user API default, dan approval_reviewer_user_id
 ├── security/
-│   ├── sfa_security.xml         # Security Groups, Record Rules (ir.rule), Technical User ber-email
-│   └── ir.model.access.csv      # Hak akses ACL per grup (tanpa izin unlink bebas)
+│   ├── sfa_security.xml         # Security Groups (termasuk group_sfa_api_service), Record Rules (ir.rule), Technical User
+│   └── ir.model.access.csv      # Hak akses ACL per grup (tanpa perm_unlink untuk driver & service account)
 ├── tests/
 │   ├── __init__.py
-│   └── test_sfa_api.py          # 42 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   ├── test_sfa_api.py          # 42 HttpCase test (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   ├── test_security_hardening.py # 18 HttpCase test (Hardening, idempotency tanggal SHA-256, least privilege, batas nominal)
+│   └── test_audit_poc.py        # 5 HttpCase test regresi PoC
 └── views/
     ├── account_move_views.xml   # Pewarisan form view account.move untuk menampilkan field sfa_idempotency_key di Info Akuntansi
     ├── delivery_route_views.xml # Form & list inherit stock.picking: Tab TMS & badge Delivered vs Invoiced

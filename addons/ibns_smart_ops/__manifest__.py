@@ -1,7 +1,7 @@
 # -*- coding: utf-8 -*-
 {
     'name': 'IBNS Smart Logistics & SFA Engine',
-    'version': '18.0.1.0.0',
+    'version': '18.0.1.0.1',
     'category': 'Operations/Logistics',
     'summary': 'TMS Dispatching, Coordinate Mapping, Geofencing, and SFA Mobile REST API',
     'description': """

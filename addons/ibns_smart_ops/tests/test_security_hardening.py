@@ -781,3 +781,200 @@ class TestSfaSecurityHardening(HttpCase):
         finally:
             self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'False')
             self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', False)
+
+    def test_sfa_user_partner_read_vs_customer_only_write(self):
+        """Memverifikasi pemisahan ir.rule res.partner untuk group_sfa_user: read company OK, write hanya customer_rank > 0."""
+        from odoo.exceptions import AccessError
+        driver = self.env['res.users'].create({
+            'name': 'Driver Audit Rule',
+            'login': f'driver_rule_{uuid.uuid4().hex[:8]}',
+            'email': 'driver_rule@ibns.local',
+            'company_id': self.company_a.id,
+            'company_ids': [(6, 0, [self.company_a.id])],
+            'groups_id': [(6, 0, [self.env.ref('ibns_smart_ops.group_sfa_user').id])],
+        })
+        pure_supplier = self.env['res.partner'].create({
+            'name': 'PT Pemasok Murni Rule Test',
+            'customer_rank': 0,
+            'supplier_rank': 1,
+            'company_id': self.company_a.id,
+        })
+        # Read partner sendiri dan partner supplier dalam company harus tetap diizinkan
+        self.assertEqual(driver.partner_id.with_user(driver).read(['name'])[0]['id'], driver.partner_id.id)
+        self.assertEqual(pure_supplier.with_user(driver).read(['name'])[0]['id'], pure_supplier.id)
+
+        # Write ke partner supplier murni via ORM harus ditolak AccessError, sedangkan ke customer diizinkan
+        with self.assertRaises(AccessError):
+            pure_supplier.with_user(driver).write({'comment': 'Should be blocked'})
+        self.outlet.with_user(driver).write({'comment': 'Allowed customer note'})
+
+    def test_service_user_least_privilege_no_unlink(self):
+        """Memverifikasi user_sfa_api_service berada di group_sfa_api_service tanpa group_sfa_manager atau hak unlink."""
+        service_user = self.env.ref('ibns_smart_ops.user_sfa_api_service').sudo()
+        self.assertTrue(service_user.has_group('ibns_smart_ops.group_sfa_api_service'))
+        self.assertFalse(service_user.has_group('ibns_smart_ops.group_sfa_manager'))
+        self.assertFalse(service_user.has_group('stock.group_stock_user'))
+        self.assertFalse(service_user.has_group('account.group_account_invoice'))
+        for model_name in ('res.partner', 'stock.picking', 'stock.move', 'stock.picking.type', 'stock.location', 'account.move'):
+            self.assertFalse(
+                self.env[model_name].with_user(service_user).has_access('unlink'),
+                f"user_sfa_api_service tidak boleh memiliki has_access('unlink') pada {model_name}",
+            )
+
+    def test_vendor_bill_idempotency_dates_legitimate_retry_vs_mismatch(self):
+        """Memverifikasi retry sah tanpa tanggal tetap 200 meski Odoo isi default date/payment term,
+        sedangkan penghilangan/penambahan invoice_date atau due_date pada replay ditolak 409."""
+        pay_term = self.env['account.payment.term'].create({
+            'name': 'Net 30 PoC Test',
+            'line_ids': [(0, 0, {'value': 'percent', 'value_amount': 100.0, 'nb_days': 30})],
+        })
+        vendor_with_term = self.env['res.partner'].create({
+            'name': f'PT Vendor Term {uuid.uuid4().hex[:6]}',
+            'supplier_rank': 1,
+            'property_supplier_payment_term_id': pay_term.id,
+            'company_id': self.company_a.id,
+        })
+        items = [{'description': 'Jasa Ekspedisi', 'quantity': 1, 'unit_price': 100000}]
+
+        # 1. Legitimate retry: Request 1 dan Request 2 sama-sama tidak mengirim invoice_date & due_date
+        key_no_dates = f"vb_no_dates_{uuid.uuid4().hex}"
+        r1 = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({'vendor_name': vendor_with_term.name, 'invoice_number': 'INV-ND-01', 'items': items}),
+            headers=self._auth_headers({'X-Idempotency-Key': key_no_dates}),
+        )
+        self.assertEqual(r1.status_code, 201)
+        bill_no_dates = self.env['account.move'].browse(r1.json()['vendor_bill_id'])
+        self.assertTrue(bill_no_dates.invoice_date)
+        self.assertTrue(bill_no_dates.invoice_date_due)
+
+        r2_retry = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({'vendor_name': vendor_with_term.name, 'invoice_number': 'INV-ND-01', 'items': items}),
+            headers=self._auth_headers({'X-Idempotency-Key': key_no_dates}),
+        )
+        self.assertEqual(r2_retry.status_code, 200)
+        self.assertTrue(r2_retry.json().get('idempotent_replay'))
+        self.assertEqual(r2_retry.json().get('vendor_bill_id'), bill_no_dates.id)
+
+        # 2. Replay mismatch: Request 1 tanpa tanggal, Request 2 tiba-tiba menyisipkan invoice_date -> 409
+        r3_add_date = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': vendor_with_term.name,
+                'invoice_number': 'INV-ND-01',
+                'invoice_date': '2026-12-01',
+                'items': items,
+            }),
+            headers=self._auth_headers({'X-Idempotency-Key': key_no_dates}),
+        )
+        self.assertEqual(r3_add_date.status_code, 409)
+
+        # 3. Replay mismatch: Request 1 mengirim due_date, Request 2 menghilangkan due_date -> 409
+        key_with_due = f"vb_with_due_{uuid.uuid4().hex}"
+        r_due_1 = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': vendor_with_term.name,
+                'invoice_number': 'INV-DUE-01',
+                'invoice_date': '2026-12-01',
+                'due_date': '2026-12-20',
+                'items': items,
+            }),
+            headers=self._auth_headers({'X-Idempotency-Key': key_with_due}),
+        )
+        self.assertEqual(r_due_1.status_code, 201)
+
+        r_due_omit = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': vendor_with_term.name,
+                'invoice_number': 'INV-DUE-01',
+                'invoice_date': '2026-12-01',
+                'items': items,
+            }),
+            headers=self._auth_headers({'X-Idempotency-Key': key_with_due}),
+        )
+        self.assertEqual(r_due_omit.status_code, 409)
+
+    def test_vendor_bill_extreme_amounts_and_subtotal_overflow_return_400(self):
+        """Memverifikasi nilai ekstrem (1e15, 1e300, 1e308) dan overflow subtotal baris ditolak bersih HTTP 400."""
+        bad_items_cases = [
+            [{'description': 'Qty Ekstrem', 'quantity': 1e308, 'unit_price': 1}],
+            [{'description': 'Price Ekstrem', 'quantity': 1, 'unit_price': 1e308}],
+            [{'description': 'Price Melebihi Batas', 'quantity': 1, 'unit_price': 1e15}],
+            [{'description': 'Subtotal Melebihi Batas', 'quantity': 1e7, 'unit_price': 1e7}],
+        ]
+        for bad_items in bad_items_cases:
+            res = self.url_open(
+                '/api/v1/vendor-bills/draft',
+                data=json.dumps({'vendor_name': self.vendor_a.name, 'items': bad_items}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res.status_code, 400, f"Payload ekstrem {bad_items!r} harus ditolak HTTP 400")
+
+    def test_vendor_bill_approval_reviewer_param_fail_closed(self):
+        """Memverifikasi approval_reviewer_user_id menunjuk reviewer manusia dan gagal bersih jika dikonfigurasi ke akun bot."""
+        res_bill = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'items': [{'description': 'Ongkos Muat', 'quantity': 1, 'unit_price': 50000}],
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_bill.status_code, 201)
+        bill_id = res_bill.json()['vendor_bill_id']
+        service_user = self.env.ref('ibns_smart_ops.user_sfa_api_service').sudo()
+        human_reviewer = self.env['res.users'].create({
+            'name': 'Human Reviewer Manager',
+            'login': f'human_rev_{uuid.uuid4().hex[:8]}',
+            'email': 'human_rev@ibns.local',
+            'company_id': self.company_a.id,
+            'company_ids': [(6, 0, [self.company_a.id])],
+            'groups_id': [(6, 0, [self.env.ref('ibns_smart_ops.group_sfa_manager').id])],
+        })
+
+        company_c = self.env['res.company'].create({
+            'name': 'PT Logistik Perusahaan Lain',
+            'currency_id': self.currency_id,
+        })
+        cross_company_reviewer = self.env['res.users'].create({
+            'name': 'Cross Company Reviewer',
+            'login': f'cross_rev_{uuid.uuid4().hex[:8]}',
+            'email': 'cross_rev@ibns.local',
+            'company_id': company_c.id,
+            'company_ids': [(6, 0, [company_c.id])],
+            'groups_id': [(6, 0, [self.env.ref('ibns_smart_ops.group_sfa_manager').id])],
+        })
+
+        try:
+            # Konfigurasi menunjuk akun bot harus ditolak 400 fail-closed
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.approval_reviewer_user_id', str(service_user.id))
+            res_bot_cfg = self.url_open(
+                f'/api/v1/vendor-bills/{bill_id}/status',
+                data=json.dumps({'reason': 'Cek reviewer bot'}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res_bot_cfg.status_code, 400)
+
+            # Konfigurasi menunjuk user lintas-company (tidak terlihat oleh caller) harus ditolak 400, bukan 403
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.approval_reviewer_user_id', str(cross_company_reviewer.id))
+            res_cross_cfg = self.url_open(
+                f'/api/v1/vendor-bills/{bill_id}/status',
+                data=json.dumps({'reason': 'Cek reviewer lintas company'}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res_cross_cfg.status_code, 400)
+
+            # Konfigurasi menunjuk reviewer manusia sah harus menugaskan activity ke reviewer tersebut
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.approval_reviewer_user_id', str(human_reviewer.id))
+            res_human_cfg = self.url_open(
+                f'/api/v1/vendor-bills/{bill_id}/status',
+                data=json.dumps({'reason': 'Cek selisih harga'}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res_human_cfg.status_code, 200)
+            self.assertEqual(res_human_cfg.json().get('assigned_to_user_id'), human_reviewer.id)
+        finally:
+            self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.approval_reviewer_user_id', False)

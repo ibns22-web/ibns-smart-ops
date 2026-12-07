@@ -22,3 +22,9 @@ class ResConfigSettings(models.TransientModel):
         config_parameter="ibns_smart_ops.sfa_api_user_id",
         help="System user context used when authenticating via the integration API key."
     )
+    approval_reviewer_user_id = fields.Many2one(
+        'res.users',
+        string="Vendor Bill Human Approval Reviewer",
+        config_parameter="ibns_smart_ops.approval_reviewer_user_id",
+        help="Global human reviewer setting assigned to NEED_HUMAN_APPROVAL activities on flagged draft vendor bills. For multi-company deployments, ensure the selected user has access to all relevant companies, or leave empty to auto-select a manager per company."
+    )

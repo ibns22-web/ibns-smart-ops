@@ -1,4 +1,7 @@
 # -*- coding: utf-8 -*-
+import hashlib
+import hmac
+import json
 import logging
 import math
 import re
@@ -14,6 +17,8 @@ from .sfa_api import (
     SfaApiController,
     MAX_DESCRIPTION_LENGTH,
     MAX_INVOICE_NUMBER_LENGTH,
+    MAX_LINE_QUANTITY,
+    MAX_MONETARY_AMOUNT,
     MAX_REASON_LENGTH,
     MAX_VENDOR_BILL_ITEMS,
     MAX_VENDOR_NAME_LENGTH,
@@ -44,18 +49,49 @@ class VendorBillApiController(SfaApiController):
         return value.replace('\\', '\\\\').replace('%', '\\%').replace('_', '\\_')
 
     def _find_vendor_partner(self, user_env, vendor_name):
-        """Mencari partner supplier secara exact case-insensitive dalam cakupan perusahaan aktif.
+        """Mencari partner supplier (supplier_rank > 0) secara exact case-insensitive dalam cakupan perusahaan aktif.
         Urutan prioritas: partner milik company aktif dulu (di PostgreSQL ORDER BY company_id ASC
-        menempatkan NULL/False di urutan akhir), lalu supplier_rank tertinggi agar vendor terpilih
-        mendahului customer bernama sama, dan id terkecil sebagai pemecah seri.
+        menempatkan NULL/False di urutan akhir), lalu supplier_rank tertinggi, dan id terkecil sebagai pemecah seri.
         """
         escaped_name = self._escape_ilike_pattern(vendor_name)
         return user_env['res.partner'].search([
             ('name', '=ilike', escaped_name),
+            ('supplier_rank', '>', 0),
             '|',
             ('company_id', '=', False),
             ('company_id', '=', user_env.company.id),
         ], order='company_id asc, supplier_rank desc, id asc', limit=1)
+
+    def _compute_vendor_bill_request_hash(
+        self,
+        company_id,
+        partner_id,
+        invoice_number,
+        invoice_lines,
+        invoice_date,
+        due_date,
+    ):
+        """Menghitung hash SHA-256 kanonik atas parameter request agar replay mismatch (termasuk penghilangan tanggal)
+        dapat dideteksi tanpa false-positive terhadap nilai default Odoo.
+        """
+        canonical = {
+            "move_type": "in_invoice",
+            "company_id": company_id,
+            "partner_id": partner_id,
+            "invoice_number": invoice_number or "",
+            "invoice_date": invoice_date or "",
+            "due_date": due_date or "",
+            "items": [
+                [
+                    req_vals['name'],
+                    f"{req_vals['quantity']:.4f}",
+                    f"{req_vals['price_unit']:.4f}",
+                ]
+                for _, _, req_vals in (invoice_lines or [])
+            ],
+        }
+        encoded = json.dumps(canonical, sort_keys=True, separators=(',', ':')).encode('utf-8')
+        return hashlib.sha256(encoded).hexdigest()
 
     def _is_vendor_bill_idempotent_matching(
         self,
@@ -64,8 +100,8 @@ class VendorBillApiController(SfaApiController):
         partner=None,
         invoice_number=None,
         invoice_lines=None,
-        invoice_date=None,
-        due_date=None,
+        invoice_date='',
+        due_date='',
     ):
         """Memvalidasi kesesuaian parameter payload request dengan draft vendor bill yang sudah ada."""
         if existing_move.move_type != 'in_invoice' or existing_move.company_id.id != company_id:
@@ -74,10 +110,27 @@ class VendorBillApiController(SfaApiController):
             return False
         if invoice_number is not None and (existing_move.ref or '') != invoice_number:
             return False
-        if invoice_date and str(existing_move.invoice_date or '') != invoice_date:
-            return False
-        if due_date and str(existing_move.invoice_date_due or '') != due_date:
-            return False
+
+        req_invoice_date = invoice_date or ''
+        req_due_date = due_date or ''
+        if existing_move.sfa_idempotency_hash:
+            expected_hash = self._compute_vendor_bill_request_hash(
+                company_id=company_id,
+                partner_id=partner.id,
+                invoice_number=invoice_number,
+                invoice_lines=invoice_lines,
+                invoice_date=req_invoice_date,
+                due_date=req_due_date,
+            )
+            if not hmac.compare_digest(existing_move.sfa_idempotency_hash, expected_hash):
+                return False
+        else:
+            existing_inv_date = str(existing_move.invoice_date or '')
+            if existing_inv_date != req_invoice_date:
+                return False
+            if req_due_date and str(existing_move.invoice_date_due or '') != req_due_date:
+                return False
+
         if invoice_lines is not None:
             existing_lines = existing_move.invoice_line_ids.sorted('id')
             if len(existing_lines) != len(invoice_lines):
@@ -205,16 +258,13 @@ class VendorBillApiController(SfaApiController):
                 raise ValueError("Purchase journal not found")
 
             invoice_lines = []
+            total_bill_amount = 0.0
             for item in items:
                 if not isinstance(item, dict):
                     raise ValueError("Each item in items must be a JSON object")
 
                 qty_raw = item.get('quantity') if item.get('quantity') is not None else 1.0
-                if isinstance(qty_raw, bool):
-                    raise ValueError("Item quantity must be a finite number greater than zero")
-                quantity = float(qty_raw)
-                if not math.isfinite(quantity) or quantity <= 0:
-                    raise ValueError("Item quantity must be a finite number greater than zero")
+                quantity = self._parse_bounded_float(qty_raw, 'Item quantity', allow_zero=False, max_value=MAX_LINE_QUANTITY)
 
                 if item.get('unit_price') is not None:
                     price_raw = item.get('unit_price')
@@ -222,11 +272,17 @@ class VendorBillApiController(SfaApiController):
                     price_raw = item.get('price_unit')
                 else:
                     price_raw = 0.0
-                if isinstance(price_raw, bool):
-                    raise ValueError("Item unit_price must be a finite number greater than or equal to zero")
-                price_unit = float(price_raw)
-                if not math.isfinite(price_unit) or price_unit < 0:
-                    raise ValueError("Item unit_price must be a finite number greater than or equal to zero")
+                price_unit = self._parse_bounded_float(price_raw, 'Item unit_price', allow_zero=True, max_value=MAX_MONETARY_AMOUNT)
+
+                try:
+                    line_subtotal = quantity * price_unit
+                except OverflowError as exc:
+                    raise ValueError("Item subtotal overflows supported numeric range") from exc
+                if not math.isfinite(line_subtotal) or line_subtotal > MAX_MONETARY_AMOUNT:
+                    raise ValueError(f"Item subtotal exceeds maximum allowed limit ({MAX_MONETARY_AMOUNT:g})")
+                total_bill_amount += line_subtotal
+                if not math.isfinite(total_bill_amount) or total_bill_amount > MAX_MONETARY_AMOUNT:
+                    raise ValueError(f"Total vendor bill amount exceeds maximum allowed limit ({MAX_MONETARY_AMOUNT:g})")
 
                 desc_raw = item.get('description') if item.get('description') is not None else item.get('name')
                 if desc_raw is None:
@@ -263,8 +319,8 @@ class VendorBillApiController(SfaApiController):
                     partner=partner if partner else None,
                     invoice_number=invoice_number,
                     invoice_lines=invoice_lines,
-                    invoice_date=invoice_date or None,
-                    due_date=due_date or None,
+                    invoice_date=invoice_date,
+                    due_date=due_date,
                 )
                 if replay_res is not None:
                     replay_payload, replay_status = replay_res
@@ -292,6 +348,14 @@ class VendorBillApiController(SfaApiController):
                 move_vals['invoice_date_due'] = due_date
             if idempotency_key:
                 move_vals['sfa_idempotency_key'] = idempotency_key
+                move_vals['sfa_idempotency_hash'] = self._compute_vendor_bill_request_hash(
+                    company_id=user_env.company.id,
+                    partner_id=partner.id,
+                    invoice_number=invoice_number,
+                    invoice_lines=invoice_lines,
+                    invoice_date=invoice_date,
+                    due_date=due_date,
+                )
 
             # Sengaja dibiarkan DRAFT (tanpa action_post) demi keamanan audit
             bill = user_env['account.move'].create(move_vals)
@@ -326,7 +390,7 @@ class VendorBillApiController(SfaApiController):
                 status=403,
                 rate_headers=rate_headers,
             )
-        except (UserError, ValidationError, ValueError, TypeError) as err:
+        except (UserError, ValidationError, ValueError, TypeError, OverflowError) as err:
             user_env.cr.rollback()
             return self._json_response({"status": "error", "message": str(err)}, status=400, rate_headers=rate_headers)
         except psycopg2.IntegrityError:
@@ -341,8 +405,8 @@ class VendorBillApiController(SfaApiController):
                         partner=resolved_partner if resolved_partner else None,
                         invoice_number=invoice_number,
                         invoice_lines=invoice_lines,
-                        invoice_date=invoice_date or None,
-                        due_date=due_date or None,
+                        invoice_date=invoice_date,
+                        due_date=due_date,
                     )
                     if replay_res is not None:
                         replay_payload, replay_status = replay_res
@@ -362,6 +426,64 @@ class VendorBillApiController(SfaApiController):
             user_env.cr.rollback()
             _logger.exception("Error creating draft vendor bill: %s", str(exc))
             return self._json_response({"status": "error", "message": "Internal server error"}, status=500, rate_headers=rate_headers)
+
+    def _resolve_human_approval_reviewer(self, user, user_env, bill):
+        """Menentukan reviewer manusia yang valid untuk activity NEED_HUMAN_APPROVAL tanpa .sudo() operasi bisnis."""
+        service_user = user_env.ref('ibns_smart_ops.user_sfa_api_service', raise_if_not_found=False)
+        service_user_id = service_user.id if service_user else None
+
+        sfa_mgr_grp = user_env.ref('ibns_smart_ops.group_sfa_manager', raise_if_not_found=False)
+        acc_mgr_grp = user_env.ref('account.group_account_manager', raise_if_not_found=False)
+        allowed_group_ids = [grp.id for grp in (sfa_mgr_grp, acc_mgr_grp) if grp]
+        if not allowed_group_ids:
+            raise ValueError("Human approval reviewer group configuration is missing")
+
+        bill_company = bill.company_id or user_env.company
+
+        def _is_valid_reviewer(candidate):
+            if not candidate or not candidate.exists() or not candidate.active or candidate.share:
+                return False
+            if service_user_id and candidate.id == service_user_id:
+                return False
+            if bill_company and bill_company not in candidate.company_ids:
+                return False
+            return any(gid in candidate.groups_id.ids for gid in allowed_group_ids)
+
+        raw_param = self._get_param_safe('ibns_smart_ops.approval_reviewer_user_id')
+        configured_str = str(raw_param).strip() if raw_param not in (None, False) else ''
+        if configured_str:
+            if not (configured_str.isascii() and configured_str.isdigit()):
+                raise ValueError("Configured approval_reviewer_user_id must be a valid positive integer user ID")
+            configured_id = int(configured_str)
+            if configured_id <= 0:
+                raise ValueError("Configured approval_reviewer_user_id must be a valid positive integer user ID")
+            configured_user = user_env['res.users'].search([('id', '=', configured_id)], limit=1)
+            if not _is_valid_reviewer(configured_user):
+                raise ValueError("Configured human approval reviewer is invalid, inactive, or lacks required company/manager access")
+            return configured_user
+
+        excluded_ids = [uid for uid in (user.id, service_user_id) if uid]
+        base_domain = [
+            ('active', '=', True),
+            ('share', '=', False),
+            ('id', 'not in', excluded_ids),
+            ('company_ids', 'in', [bill_company.id]),
+        ]
+        for grp in (sfa_mgr_grp, acc_mgr_grp):
+            if not grp:
+                continue
+            candidate = user_env['res.users'].search(
+                base_domain + [('groups_id', 'in', [grp.id])],
+                order='id asc',
+                limit=1,
+            )
+            if candidate:
+                return candidate
+
+        if _is_valid_reviewer(user):
+            return user
+
+        raise ValueError("No active human approval reviewer configured or available for this company")
 
     @http.route('/api/v1/vendor-bills/<int:bill_id>/status', type='http', auth='public', methods=['POST', 'PATCH'], csrf=False, save_session=False)
     def flag_vendor_bill_approval(self, bill_id, **post):
@@ -403,6 +525,33 @@ class VendorBillApiController(SfaApiController):
             if bill.state != 'draft':
                 raise ValueError("Only draft vendor bills can be flagged for human approval")
 
+            # Serialisasi pengecekan & pembuatan activity NEED_HUMAN_APPROVAL untuk mencegah duplikasi pada retry konkuren
+            self._acquire_advisory_lock(user_env.cr, f"vb_status:{bill.id}")
+            user_env.invalidate_all()
+            bill = user_env['account.move'].browse(bill_id)
+            if not bill.exists() or bill.move_type != 'in_invoice':
+                return self._json_response({"status": "error", "message": "Vendor bill not found"}, status=404, rate_headers=rate_headers)
+            if bill.state != 'draft':
+                raise ValueError("Only draft vendor bills can be flagged for human approval")
+
+            existing_activity = bill.activity_ids.filtered(
+                lambda act: (act.summary or '').startswith('NEED_HUMAN_APPROVAL')
+            )[:1]
+            if existing_activity:
+                return self._json_response(
+                    {
+                        "status": "success",
+                        "vendor_bill_id": bill.id,
+                        "approval_status": "NEED_HUMAN_APPROVAL",
+                        "idempotent_replay": True,
+                        "assigned_to_user_id": existing_activity.user_id.id,
+                    },
+                    status=200,
+                    rate_headers=rate_headers,
+                )
+
+            reviewer = self._resolve_human_approval_reviewer(user, user_env, bill)
+
             email_from = user.email_formatted or user.email or f'"{user.name}" <noreply@ibns.local>'
             author_id = user.partner_id.id if user.partner_id else False
 
@@ -419,7 +568,7 @@ class VendorBillApiController(SfaApiController):
                 'mail.mail_activity_data_todo',
                 summary='NEED_HUMAN_APPROVAL: Cek Selisih Nota Supplier',
                 note=Markup(f"<b>Alasan Penahanan:</b> {reason}"),
-                user_id=user.id,
+                user_id=reviewer.id,
             )
 
             return self._json_response(
@@ -427,6 +576,8 @@ class VendorBillApiController(SfaApiController):
                     "status": "success",
                     "vendor_bill_id": bill.id,
                     "approval_status": "NEED_HUMAN_APPROVAL",
+                    "idempotent_replay": False,
+                    "assigned_to_user_id": reviewer.id,
                 },
                 status=200,
                 rate_headers=rate_headers,

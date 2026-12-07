@@ -9,3 +9,9 @@ access_stock_picking_type_sfa_user,stock.picking.type.sfa.user,stock.model_stock
 access_stock_picking_type_sfa_manager,stock.picking.type.sfa.manager,stock.model_stock_picking_type,group_sfa_manager,1,1,1,1
 access_stock_location_sfa_user,stock.location.sfa.user,stock.model_stock_location,group_sfa_user,1,0,0,0
 access_stock_location_sfa_manager,stock.location.sfa.manager,stock.model_stock_location,group_sfa_manager,1,1,1,1
+access_res_partner_sfa_api_service,res.partner.sfa.api.service,base.model_res_partner,group_sfa_api_service,1,1,1,0
+access_account_move_sfa_api_service,account.move.sfa.api.service,account.model_account_move,group_sfa_api_service,1,1,1,0
+access_account_move_line_sfa_api_service,account.move.line.sfa.api.service,account.model_account_move_line,group_sfa_api_service,1,1,1,0
+access_account_journal_sfa_api_service,account.journal.sfa.api.service,account.model_account_journal,group_sfa_api_service,1,0,0,0
+access_sale_order_sfa_api_service,sale.order.sfa.api.service,sale.model_sale_order,group_sfa_api_service,1,1,0,0
+access_sale_order_line_sfa_api_service,sale.order.line.sfa.api.service,sale.model_sale_order_line,group_sfa_api_service,1,1,0,0

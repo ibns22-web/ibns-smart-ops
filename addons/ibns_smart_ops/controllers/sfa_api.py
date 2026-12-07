@@ -62,6 +62,8 @@ MAX_VENDOR_NAME_LENGTH = 255
 MAX_INVOICE_NUMBER_LENGTH = 128
 MAX_IDEMPOTENCY_KEY_LENGTH = 128
 MIN_STATIC_FALLBACK_KEY_LENGTH = 32
+MAX_MONETARY_AMOUNT = 1e12  # Batas aman presisi IEEE-754 float akuntansi Odoo (mencegah rounding drift & OverflowError)
+MAX_LINE_QUANTITY = 1e9
 
 DEFAULT_TRUSTED_PROXY_CIDRS = (
     '127.0.0.0/8',
@@ -486,13 +488,32 @@ class SfaApiController(http.Controller):
             )
         return cleaned, None
 
+    def _acquire_advisory_lock(self, cr, lock_key):
+        """Mengambil advisory lock PostgreSQL berbasis transaksi untuk menyerialisasi operasi konkuren."""
+        digest = hashlib.blake2b(lock_key.encode('utf-8'), digest_size=8).digest()
+        lock_id = int.from_bytes(digest, byteorder='big', signed=True)
+        cr.execute("SELECT pg_advisory_xact_lock(%s)", (lock_id,))
+
     def _acquire_idempotency_lock(self, cr, idempotency_key):
         """Mengambil advisory lock PostgreSQL berbasis transaksi untuk menyerialisasi request
         konkuren dengan Idempotency-Key identik sebelum membaca/membuat account.move.
         """
-        digest = hashlib.blake2b(f"sfa_idem:{idempotency_key}".encode('utf-8'), digest_size=8).digest()
-        lock_id = int.from_bytes(digest, byteorder='big', signed=True)
-        cr.execute("SELECT pg_advisory_xact_lock(%s)", (lock_id,))
+        self._acquire_advisory_lock(cr, f"sfa_idem:{idempotency_key}")
+
+    def _parse_bounded_float(self, raw_value, field_name, allow_zero=False, max_value=MAX_MONETARY_AMOUNT):
+        """Memvalidasi angka finite dengan batas bawah & batas atas aman terhadap OverflowError dan precision loss."""
+        bound_phrase = "greater than or equal to zero" if allow_zero else "greater than zero"
+        if isinstance(raw_value, bool):
+            raise ValueError(f"{field_name} must be a finite number {bound_phrase}")
+        try:
+            parsed = float(raw_value)
+        except (ValueError, TypeError, OverflowError) as exc:
+            raise ValueError(f"Invalid {field_name} format") from exc
+        if not math.isfinite(parsed) or (parsed < 0 if allow_zero else parsed <= 0):
+            raise ValueError(f"{field_name} must be a finite number {bound_phrase}")
+        if parsed > max_value:
+            raise ValueError(f"{field_name} exceeds maximum allowed limit ({max_value:g})")
+        return parsed
 
     def _authenticate_request(self):
         """Autentikasi request via Odoo Native API Key (scope='rpc') atau System Fallback Key opsional.
@@ -880,6 +901,11 @@ class SfaApiController(http.Controller):
             if company_error:
                 return company_error
             partner = partner.with_env(user_env)
+            if partner.customer_rank <= 0:
+                return self._json_response(
+                    {"status": "error", "message": "Forbidden or invalid outlet: target partner is not a customer"},
+                    status=400,
+                )
         except AccessError as ae:
             _logger.warning("AccessError browsing partner %s by user %s: %s", outlet_id, user.login, str(ae))
             return Response(
@@ -1091,22 +1117,12 @@ class SfaApiController(http.Controller):
         if sale_order_id is None and raw_amount is None:
             return self._json_response({"status": "error", "message": "amount is required"}, status=400)
         if raw_amount is not None:
-            if isinstance(raw_amount, bool):
-                return self._json_response(
-                    {"status": "error", "message": "amount must be a finite number greater than zero"},
-                    status=400,
-                )
-            # Validasi ketat finite number: Tolak NaN, Infinity, -Infinity, dan <= 0
+            # Validasi ketat finite number & batas atas: Tolak bool, NaN, Infinity, <= 0, serta nilai ekstrem (> MAX_MONETARY_AMOUNT)
             try:
-                amount = float(raw_amount)
-                if not math.isfinite(amount) or amount <= 0:
-                    _logger.warning("Rejected non-finite or non-positive invoice amount: %s", raw_amount)
-                    return self._json_response(
-                        {"status": "error", "message": "amount must be a finite number greater than zero"},
-                        status=400,
-                    )
-            except (ValueError, TypeError):
-                return self._json_response({"status": "error", "message": "Invalid amount format"}, status=400)
+                amount = self._parse_bounded_float(raw_amount, 'amount', allow_zero=False, max_value=MAX_MONETARY_AMOUNT)
+            except ValueError as err:
+                _logger.warning("Rejected invalid invoice amount (%s): %s", raw_amount, str(err))
+                return self._json_response({"status": "error", "message": str(err)}, status=400)
 
         raw_description = payload.get('description')
         if raw_description is not None and not isinstance(raw_description, str):
@@ -1292,7 +1308,7 @@ class SfaApiController(http.Controller):
                 {"status": "error", "message": "Forbidden: Insufficient permissions to create or post invoices"},
                 status=403,
             )
-        except (UserError, ValidationError, ValueError) as ue:
+        except (UserError, ValidationError, ValueError, OverflowError) as ue:
             user_env.cr.rollback()
             if sale_order and idempotency_key:
                 user_env.invalidate_all()

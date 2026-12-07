@@ -110,11 +110,13 @@ All controller endpoints are decorated with `save_session=False`, ensuring Odoo 
 
 ### User Group Access Permissions
 - **`ibns_smart_ops.group_sfa_user` (Field Sales / Drivers)**:
-  - Can read outlet records and view delivery routes assigned to their specific account via foreign key relation isolation `driver_id = user.id` (`Many2one('res.users')`).
-  - Can post visit check-in chatter notes on partner records.
-  - **Strictly prohibited from unlinking records (`perm_unlink = 0`) and prohibited from creating invoices**. Requests to the invoice endpoint are automatically rejected with **HTTP 403 Forbidden**.
+  - Can read outlet and company partner records (`perm_read = 1`), view assigned delivery pickings/moves via `driver_id = user.id`, and post visit check-ins (`POST /api/v1/sfa/sync-visit`) strictly on registered customer outlets (`customer_rank > 0`). Both controller validation and `ir.rule` (`rule_res_partner_sfa_user_write`) block writes to non-customer partners (`customer_rank = 0`).
+  - **Prohibited from unlinking records (`perm_unlink = 0`) and creating/posting invoices** (rejected with **HTTP 403 Forbidden**).
+- **`ibns_smart_ops.group_sfa_api_service` (`user_sfa_api_service` Technical Service Account)**:
+  - Least-privilege integration group inheriting `group_sfa_user` with read/create/write access as needed and **zero `perm_unlink` permissions** (`perm_unlink = 0` on `res.partner`, `stock.picking`, `stock.move`, `stock.picking.type`, `stock.location`, and `account.move`).
+  - Serves `GET /api/v1/sfa/outlets`, `POST /api/v1/sfa/sync-visit`, `POST /api/v1/vendor-bills/draft`, and `POST/PATCH /api/v1/vendor-bills/<id>/status`. Because Odoo core (`account.move._post()`) requires `account.group_account_invoice` (which grants `perm_unlink = 1` on `account.move`), `POST /api/v1/sfa/invoices` requires a user holding `account.group_account_invoice` (such as `group_sfa_manager` or an Invoicing user).
 - **`ibns_smart_ops.group_sfa_manager` (Logistics & Operations Managers)**:
-  - Full administrative access to dispatch scheduling, invoice creation, and module system configurations.
+  - Implies `group_sfa_user`, `stock.group_stock_user`, and `account.group_account_invoice`; holds operational management, billing (`POST /api/v1/sfa/invoices`), and module settings access.
 
 ### Audit Trail (Real User Attribution)
 Every check-in log and invoice creation is attributed directly to the authenticating Odoo user record (`res.users`), ensuring end-to-end accountability within Odoo's mail chatter and financial audit logs.
@@ -243,7 +245,7 @@ Supports **2 Operational Modes**:
 #### Request Payload Specification (JSON Body)
 - `partner_id` *(integer, required)*: Odoo customer partner ID (`res.partner`). Boolean types are rejected (HTTP 400).
 - `sale_order_id` *(integer, optional)*: Odoo Sales Order ID (`sale.order`). Boolean types are rejected (HTTP 400). Must belong to the specified `partner_id`.
-- `amount` *(float, required if `sale_order_id` is omitted)*: Net invoice amount. Must be a finite number greater than zero ($\text{amount} > 0$). `NaN`, `inf`, `-inf`, or $\le 0$ are rejected (HTTP 400). If `sale_order_id` is provided, `amount` is optional since totals derive directly from sales order lines.
+- `amount` *(float, required if `sale_order_id` is omitted)*: Net invoice amount. Must be a finite number in range $0 < \text{amount} \le 1\text{e}12$. `NaN`, `inf`, `-inf`, booleans, $\le 0$, values $> 1\text{e}12$, and `OverflowError` inputs (e.g., `1e308`) are rejected with **HTTP 400**. If `sale_order_id` is provided, `amount` is optional since totals derive directly from sales order lines.
 - `description` *(string, optional)*: Line item description for ad-hoc invoices (default: `"SFA Field Invoice"`).
 - `idempotency_key` *(string, optional)*: Alternative idempotency key passed within the JSON body if client environments cannot set custom HTTP headers.
 
@@ -372,14 +374,16 @@ Creates a Vendor Bill (`account.move`, `move_type='in_invoice'`) in **Draft** st
 - `X-Company-Id: <COMPANY_ID>` *(optional; multi-company context selector)*
 
 #### Request Payload Specification (JSON Body)
-- `vendor_name` *(string, required; alias `supplier`)*: Supplier name. Matched case-insensitively (`ilike`) on `res.partner` within `[False, user_env.company.id]`; if not found, a supplier partner (`supplier_rank=1`) is created automatically.
+- `vendor_name` *(string, required; alias `supplier`)*: Supplier name. Matched exact case-insensitively (`=ilike`, with SQL wildcards `\`, `%`, `_` escaped) on `res.partner` filtered strictly by `supplier_rank > 0` within `[False, user_env.company.id]` (prioritizing active company over global partners). Pure customers (`supplier_rank = 0`) are never matched.
+- `auto_create_vendor` *(boolean, optional; default `false`)*: Must be explicitly set to `true` to auto-create a new vendor partner (`supplier_rank = 1`, bound to `user_env.company.id`) if not found; otherwise returns **HTTP 400**.
 - `invoice_number` *(string, optional)*: Supplier invoice reference stored in `account.move.ref`.
-- `invoice_date` *(string `YYYY-MM-DD`, optional)*: Bill date validated via `fields.Date.from_string()`. Defaults to today's context date if omitted.
-- `due_date` *(string `YYYY-MM-DD`, optional)*: Payment due date (`invoice_date_due`) validated via `fields.Date.from_string()`.
-- `items` *(array of objects, optional; alias `lines`)*: Invoice line items:
-  - `description` *(string, optional; alias `name`, default `"Item Supplier"`)*
-  - `quantity` *(number, optional; default `1.0`, must be finite, booleans rejected)*
-  - `unit_price` *(number, optional; alias `price_unit`, default `0.0`, must be finite, booleans rejected)*
+- `invoice_date` *(string `YYYY-MM-DD`, optional)*: Bill date validated strictly via `^\d{4}-\d{2}-\d{2}$` and `fields.Date.from_string()`. Defaults to today's context date if omitted.
+- `due_date` *(string `YYYY-MM-DD`, optional)*: Payment due date (`invoice_date_due`) validated strictly via `^\d{4}-\d{2}-\d{2}$` and `fields.Date.from_string()`.
+- `items` *(array of objects, required; alias `lines`, 1–500 items)*: Invoice line items:
+  - `description` *(string, optional; alias `name`, default `"Item Supplier"`, max 500 chars)*
+  - `quantity` *(number, optional; default `1.0`, finite, $0 < \text{quantity} \le 1\text{e}9$, booleans rejected)*
+  - `unit_price` *(number, optional; alias `price_unit`, default `0.0`, finite, $0 \le \text{unit\_price} \le 1\text{e}12$, booleans rejected; line subtotal and total bill amount must also be $\le 1\text{e}12$)*
+- **Idempotency Fingerprinting (`sfa_idempotency_hash`)**: When `Idempotency-Key` / `X-Idempotency-Key` is provided, a canonical SHA-256 hash of the request inputs (including presence/omission of `invoice_date` and `due_date`) is stored in `account.move.sfa_idempotency_hash`. Legitimate retries omitting dates still return **HTTP 200** (`idempotent_replay: true`) even when Odoo populates default dates/payment terms, whereas parameter mismatches (including adding or omitting `invoice_date` / `due_date` on replay) return **HTTP 409 Conflict**.
 
 #### Example Request (cURL)
 ```bash
@@ -431,14 +435,17 @@ When an identical `Idempotency-Key` / `X-Idempotency-Key` is retried for the sam
 
 ### 5. POST / PATCH `/api/v1/vendor-bills/<int:bill_id>/status`
 
-Escalates an existing Draft Vendor Bill for manual finance review by posting a highlighted `[NEED_HUMAN_APPROVAL]` audit note in the chatter (`message_post`) and scheduling a follow-up activity (`mail.mail_activity_data_todo`) assigned to the authenticating user.
+Escalates an existing **draft** Vendor Bill for manual finance review by posting a `[NEED_HUMAN_APPROVAL]` note in the chatter (`message_post`) and scheduling a To-Do activity (`mail.mail_activity_data_todo`) assigned to a valid human reviewer.
+
+- **Concurrency & Retry Idempotency**: Protected by PostgreSQL transaction-level advisory lock (`pg_advisory_xact_lock` keyed by `bill_id`). If an open `NEED_HUMAN_APPROVAL` activity already exists on the bill, retries return **HTTP 200 OK** with `"idempotent_replay": true` without creating duplicate activities or chatter notes.
+- **Human Reviewer Resolution**: Reads global parameter `ibns_smart_ops.approval_reviewer_user_id` (Settings ➔ Technical / TMS & SFA Ops); if unset, selects an active internal user in `ibns_smart_ops.group_sfa_manager` or `account.group_account_manager` with access to the bill's company, always excluding `user_sfa_api_service`. Fails closed (**HTTP 400**) if no valid human reviewer exists or if configured user is invalid/cross-company.
 
 #### Headers
 - `Authorization: Bearer <YOUR_SFA_API_KEY>` *(required; also accepts `X-IBNS-KEY`)*
 - `Content-Type: application/json` *(required)*
 
 #### Request Payload Specification (JSON Body)
-- `reason` *(string, optional)*: Discrepancy explanation displayed in the chatter and To-Do activity note (HTML-escaped via `markupsafe.escape()`). Defaults to `"Selisih data terdeteksi oleh AI Reconciler"` if omitted or blank.
+- `reason` *(string, optional; max 2000 chars)*: Discrepancy explanation displayed in the chatter and To-Do activity note (HTML-escaped via `markupsafe.escape()`). Defaults to `"Selisih data terdeteksi oleh AI Reconciler"` if omitted or blank.
 
 #### Example Request (cURL)
 ```bash
@@ -455,7 +462,9 @@ curl -X PATCH "http://localhost:8069/api/v1/vendor-bills/101/status" \
 {
   "status": "success",
   "vendor_bill_id": 101,
-  "approval_status": "NEED_HUMAN_APPROVAL"
+  "approval_status": "NEED_HUMAN_APPROVAL",
+  "idempotent_replay": false,
+  "assigned_to_user_id": 2
 }
 ```
 
@@ -558,7 +567,10 @@ For headless backend-to-backend integrations without interactive user accounts:
 
 ## 🧪 Automated Test Suite Execution Guide
 
-This module is accompanied by a **42 integration test suite** executed automatically via Odoo's `HttpCase` test runner ([test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py)).
+This module (`18.0.1.0.1`) is accompanied by **65 post-install `HttpCase` tests** (**71 tests** total reported by the Odoo test runner, `0 failed, 0 errors`) across three test modules:
+- [test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py) (42 tests: core SFA API, auth, RBAC, geofencing, idempotency, multi-company, rate guard)
+- [test_security_hardening.py](addons/ibns_smart_ops/tests/test_security_hardening.py) (18 tests: proxy IP validation, LRU eviction, vendor bill hardening, SHA-256 date-aware idempotency, reviewer resolution, least-privilege service account, numeric bounds)
+- [test_audit_poc.py](addons/ibns_smart_ops/tests/test_audit_poc.py) (5 regression PoC tests covering non-customer check-in, pure-customer vendor lookup, omitted-date idempotency replay, `/status` retry deduplication/human assignment, and `1e300`/`1e308` validation)
 
 ### 1. Run Complete Test Suite
 Execute the following command in your terminal:
@@ -636,20 +648,25 @@ addons/ibns_smart_ops/
 ├── __manifest__.py              # Module metadata, dependencies, security & view definitions
 ├── controllers/
 │   ├── __init__.py
-│   ├── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter
-│   └── vendor_bill_api.py       # Vendor Bill REST API: Draft in_invoice creation & NEED_HUMAN_APPROVAL escalation
+│   ├── sfa_api.py               # REST API: Rate Guard, Geofencing, RBAC auth, Idempotency, Chatter, Numeric bounds
+│   └── vendor_bill_api.py       # Vendor Bill REST API: Draft in_invoice, SHA-256 idempotency, advisory lock & human reviewer escalation
+├── migrations/
+│   └── 18.0.1.0.1/
+│       └── post-migrate.py      # Migrates existing user_sfa_api_service to least-privilege group_sfa_api_service
 ├── models/
 │   ├── __init__.py
 │   ├── partner_tms.py           # Inherit res.partner: GPS, geofence radius, OSM preview iframe
 │   ├── tms_route.py             # Inherit stock.picking: route status & Delivered vs Invoiced audit
-│   ├── account_move.py          # Inherit account.move: sfa_idempotency_key with PostgreSQL UNIQUE constraint
-│   └── res_config_settings.py   # Token & integration user configuration in Odoo Settings
+│   ├── account_move.py          # Inherit account.move: sfa_idempotency_key (UNIQUE) & sfa_idempotency_hash (SHA-256)
+│   └── res_config_settings.py   # Token, default API user & approval_reviewer_user_id settings
 ├── security/
-│   ├── sfa_security.xml         # Security Groups, Record Rules (ir.rule), Technical User with email
-│   └── ir.model.access.csv      # ACL model access per group (no unrestricted unlink)
+│   ├── sfa_security.xml         # Security Groups (incl. group_sfa_api_service), Record Rules (ir.rule), Technical User
+│   └── ir.model.access.csv      # ACL model access per group (no perm_unlink for driver or service account)
 ├── tests/
 │   ├── __init__.py
-│   └── test_sfa_api.py          # 42 HttpCase test suites (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   ├── test_sfa_api.py          # 42 HttpCase tests (Rate limit, Geofence, Idempotency, RBAC, Chatter)
+│   ├── test_security_hardening.py # 18 HttpCase tests (Hardening, SHA-256 date idempotency, least privilege, numeric bounds)
+│   └── test_audit_poc.py        # 5 HttpCase regression PoC tests
 └── views/
     ├── account_move_views.xml   # Inherited account.move form view displaying sfa_idempotency_key in Accounting Info
     ├── delivery_route_views.xml # Form & list inherit stock.picking: TMS tab & Delivered vs Invoiced badge

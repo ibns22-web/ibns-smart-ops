@@ -18,6 +18,9 @@
                         <setting id="sfa_api_user_setting" help="Designated system user whose access rights are applied to integration API calls. Prevents superuser privilege escalation.">
                             <field name="sfa_api_user_id"/>
                         </setting>
+                        <setting id="sfa_approval_reviewer_setting" help="Designated human reviewer assigned to NEED_HUMAN_APPROVAL activities when a vendor bill requires manual verification.">
+                            <field name="approval_reviewer_user_id"/>
+                        </setting>
                     </block>
                 </app>
             </xpath>

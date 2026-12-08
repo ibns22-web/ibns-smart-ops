@@ -567,9 +567,9 @@ For headless backend-to-backend integrations without interactive user accounts:
 
 ## 🧪 Automated Test Suite Execution Guide
 
-This module (`18.0.1.0.1`) is accompanied by **65 post-install `HttpCase` tests** (**71 tests** total reported by the Odoo test runner, `0 failed, 0 errors`) across three test modules:
+This module (`18.0.1.0.1`) is accompanied by **70 post-install `HttpCase` tests** (**76 tests** total reported by the Odoo test runner, `0 failed, 0 errors`) across three test modules:
 - [test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py) (42 tests: core SFA API, auth, RBAC, geofencing, idempotency, multi-company, rate guard)
-- [test_security_hardening.py](addons/ibns_smart_ops/tests/test_security_hardening.py) (18 tests: proxy IP validation, LRU eviction, vendor bill hardening, SHA-256 date-aware idempotency, reviewer resolution, least-privilege service account, numeric bounds)
+- [test_security_hardening.py](addons/ibns_smart_ops/tests/test_security_hardening.py) (23 tests: proxy IP validation, LRU eviction, vendor bill hardening, SHA-256 date-aware idempotency, reviewer resolution, least-privilege service account, numeric bounds)
 - [test_audit_poc.py](addons/ibns_smart_ops/tests/test_audit_poc.py) (5 regression PoC tests covering non-customer check-in, pure-customer vendor lookup, omitted-date idempotency replay, `/status` retry deduplication/human assignment, and `1e300`/`1e308` validation)
 
 ### 1. Run Complete Test Suite
@@ -665,7 +665,7 @@ addons/ibns_smart_ops/
 ├── tests/
 │   ├── __init__.py
 │   ├── test_sfa_api.py          # 42 HttpCase tests (Rate limit, Geofence, Idempotency, RBAC, Chatter)
-│   ├── test_security_hardening.py # 18 HttpCase tests (Hardening, SHA-256 date idempotency, least privilege, numeric bounds)
+│   ├── test_security_hardening.py # 23 HttpCase tests (Hardening, SHA-256 date idempotency, least privilege, numeric bounds)
 │   └── test_audit_poc.py        # 5 HttpCase regression PoC tests
 └── views/
     ├── account_move_views.xml   # Inherited account.move form view displaying sfa_idempotency_key in Accounting Info

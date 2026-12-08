@@ -567,9 +567,9 @@ Jika ingin mengintegrasikan sistem backend tanpa bergantung pada profil pengguna
 
 ## 🧪 Panduan Menjalankan Automated Test Suite
 
-Modul ini (`18.0.1.0.1`) dilengkapi **65 post-install `HttpCase` test** (**71 test** total tercatat oleh test runner Odoo, `0 failed, 0 errors`) pada tiga file pengujian:
+Modul ini (`18.0.1.0.1`) dilengkapi **70 post-install `HttpCase` test** (**76 test** total tercatat oleh test runner Odoo, `0 failed, 0 errors`) pada tiga file pengujian:
 - [test_sfa_api.py](addons/ibns_smart_ops/tests/test_sfa_api.py) (42 test: endpoint SFA inti, autentikasi, RBAC, geofencing, idempotency, multi-company, rate guard)
-- [test_security_hardening.py](addons/ibns_smart_ops/tests/test_security_hardening.py) (18 test: hardening proxy IP, LRU eviction, vendor bill hardening, SHA-256 date-aware idempotency, penugasan reviewer, least-privilege service account, batas angka ekstrem)
+- [test_security_hardening.py](addons/ibns_smart_ops/tests/test_security_hardening.py) (23 test: hardening proxy IP, LRU eviction, vendor bill hardening, SHA-256 date-aware idempotency, penugasan reviewer, least-privilege service account, batas angka ekstrem)
 - [test_audit_poc.py](addons/ibns_smart_ops/tests/test_audit_poc.py) (5 test regresi PoC untuk check-in non-customer, lookup customer murni pada vendor bill, replay idempotency tanpa `invoice_date`, deduplikasi/penugasan `/status`, serta penolakan `1e300`/`1e308`)
 
 ### 1. Perintah Menjalankan Seluruh Test
@@ -665,7 +665,7 @@ addons/ibns_smart_ops/
 ├── tests/
 │   ├── __init__.py
 │   ├── test_sfa_api.py          # 42 HttpCase test (Rate limit, Geofence, Idempotency, RBAC, Chatter)
-│   ├── test_security_hardening.py # 18 HttpCase test (Hardening, idempotency tanggal SHA-256, least privilege, batas nominal)
+│   ├── test_security_hardening.py # 23 HttpCase test (Hardening, idempotency tanggal SHA-256, least privilege, batas nominal)
 │   └── test_audit_poc.py        # 5 HttpCase test regresi PoC
 └── views/
     ├── account_move_views.xml   # Pewarisan form view account.move untuk menampilkan field sfa_idempotency_key di Info Akuntansi

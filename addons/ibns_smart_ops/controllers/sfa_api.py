@@ -275,7 +275,7 @@ class SfaApiController(http.Controller):
         Mengembalikan tuple (rate_headers, error_response).
         """
         global _rate_limit_last_cleanup
-        now = time.time()
+        now = time.monotonic()
         window_start = now - RATE_LIMIT_WINDOW
 
         client_ip = self._get_client_ip()

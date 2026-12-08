@@ -2,11 +2,15 @@ import json
 import os
 import uuid
 from collections import OrderedDict
+from types import SimpleNamespace
 from unittest.mock import patch
 
 import psycopg2
 from odoo.addons.ibns_smart_ops.controllers import sfa_api as sfa_api_module
 from odoo.addons.ibns_smart_ops.controllers.sfa_api import _rate_limit_records
+from odoo.addons.ibns_smart_ops.controllers.vendor_bill_api import (
+    VendorBillApiController,
+)
 from odoo.tests import HttpCase, tagged
 from odoo.tools import config as odoo_config
 from odoo.tools import mute_logger
@@ -1022,3 +1026,204 @@ class TestSfaSecurityHardening(HttpCase):
             self.assertFalse(bill.invoice_line_ids.mapped('tax_ids'))
         finally:
             purchase_journal.default_account_id.write({'tax_ids': [(6, 0, orig_tax_ids)]})
+
+    def test_vendor_bill_requires_explicit_unit_price(self):
+        """Memverifikasi key unit_price atau price_unit wajib eksplisit di setiap item (tidak diam-diam fallback ke 0.0),
+        sedangkan nilai eksplisit 0 tetap diizinkan untuk item bonus/gratis."""
+        missing_price_items = [
+            [{'description': 'Kertas A4 Tanpa Harga', 'quantity': 2}],
+            [{'description': 'Typo Key Price', 'quantity': 2, 'price': 50000}],
+            [{'description': 'Typo CamelCase', 'quantity': 2, 'unitPrice': 50000}],
+            [{'description': 'Null Unit Price', 'quantity': 2, 'unit_price': None}],
+        ]
+        for bad_items in missing_price_items:
+            res = self.url_open(
+                '/api/v1/vendor-bills/draft',
+                data=json.dumps({'vendor_name': self.vendor_a.name, 'items': bad_items}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res.status_code, 400, f"Item tanpa unit_price/price_unit {bad_items!r} harus ditolak 400")
+            self.assertIn('unit_price', res.json().get('message', '').lower())
+
+        # Nilai eksplisit 0 pada unit_price maupun price_unit tetap diterima (item bonus/gratis)
+        for free_item in (
+            {'description': 'Bonus Sample A', 'quantity': 1, 'unit_price': 0},
+            {'description': 'Bonus Sample B', 'quantity': 2, 'price_unit': 0},
+        ):
+            res_free = self.url_open(
+                '/api/v1/vendor-bills/draft',
+                data=json.dumps({'vendor_name': self.vendor_a.name, 'items': [free_item]}),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res_free.status_code, 201)
+            self.assertEqual(res_free.json().get('amount_total'), 0.0)
+
+        # Alias price_unit bernilai positif tetap berfungsi
+        res_alias = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'items': [{'description': 'Item Alias Harga', 'quantity': 2, 'price_unit': 45000}],
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_alias.status_code, 201)
+        self.assertEqual(res_alias.json().get('amount_total'), 90000.0)
+
+    def test_vendor_bill_auto_create_vendor_race_prevented_by_advisory_lock(self):
+        """Memverifikasi advisory lock vb_vendor:{company_id}:{vendor_name.lower()} + invalidate_all() + cek ulang
+        _find_vendor_partner mencegah duplikasi res.partner saat auto_create_vendor=True dalam kondisi race."""
+        race_vendor_name = f"PT Pemasok Konkuren {uuid.uuid4().hex[:6]}"
+        existing_vendor = self.env['res.partner'].create({
+            'name': race_vendor_name,
+            'supplier_rank': 1,
+            'company_id': self.company_a.id,
+        })
+        expected_lock_key = f"vb_vendor:{self.company_a.id}:{race_vendor_name.lower()}"
+
+        orig_find = VendorBillApiController._find_vendor_partner
+        orig_lock = VendorBillApiController._acquire_advisory_lock
+        orig_invalidate = type(self.env).invalidate_all
+        events = []
+        find_calls = [0]
+
+        def wrapped_find(ctrl, user_env, vname):
+            find_calls[0] += 1
+            if find_calls[0] == 1:
+                events.append('find_1_miss')
+                return user_env['res.partner'].browse()
+            result = orig_find(ctrl, user_env, vname)
+            events.append('find_2_hit' if result else 'find_2_miss')
+            return result
+
+        def wrapped_lock(ctrl, cr, lock_key):
+            events.append(f'lock:{lock_key}')
+            return orig_lock(ctrl, cr, lock_key)
+
+        def wrapped_invalidate(env_self, *args, **kwargs):
+            if events and events[-1] == f'lock:{expected_lock_key}':
+                events.append('invalidate')
+            return orig_invalidate(env_self, *args, **kwargs)
+
+        with patch.object(VendorBillApiController, '_find_vendor_partner', side_effect=wrapped_find, autospec=True), \
+             patch.object(VendorBillApiController, '_acquire_advisory_lock', side_effect=wrapped_lock, autospec=True), \
+             patch.object(type(self.env), 'invalidate_all', side_effect=wrapped_invalidate, autospec=True):
+            res = self.url_open(
+                '/api/v1/vendor-bills/draft',
+                data=json.dumps({
+                    'vendor_name': race_vendor_name,
+                    'auto_create_vendor': True,
+                    'invoice_number': f'INV-RACE-{uuid.uuid4().hex[:6]}',
+                    'items': [{'description': 'Pengadaan Konkuren', 'quantity': 1, 'unit_price': 125000}],
+                }),
+                headers=self._auth_headers(),
+            )
+
+        self.assertEqual(res.status_code, 201)
+        self.assertEqual(events, ['find_1_miss', f'lock:{expected_lock_key}', 'invalidate', 'find_2_hit'])
+        partner_count = self.env['res.partner'].search_count([
+            ('name', '=ilike', race_vendor_name),
+            ('company_id', '=', self.company_a.id),
+        ])
+        self.assertEqual(partner_count, 1, "Tidak boleh ada vendor duplikat saat race auto_create_vendor=True")
+        bill = self.env['account.move'].browse(res.json()['vendor_bill_id'])
+        self.assertEqual(bill.partner_id.id, existing_vendor.id)
+
+    def test_vendor_bill_rejects_due_date_before_invoice_date(self):
+        """Memverifikasi due_date < invoice_date ditolak HTTP 400, sedangkan due_date >= invoice_date diterima."""
+        base_items = [{'description': 'Biaya Kirim', 'quantity': 1, 'unit_price': 100000}]
+
+        # 1. Eksplisit due_date < invoice_date -> HTTP 400
+        res_earlier = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_date': '2026-12-15',
+                'due_date': '2026-12-10',
+                'items': base_items,
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_earlier.status_code, 400)
+        self.assertIn('due_date', res_earlier.json().get('message', '').lower())
+
+        # 2. invoice_date dihilangkan (default hari ini) dengan due_date lampau -> HTTP 400
+        res_past_due = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'due_date': '2020-01-01',
+                'items': base_items,
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_past_due.status_code, 400)
+        self.assertIn('due_date', res_past_due.json().get('message', '').lower())
+
+        # 3. due_date == invoice_date (jatuh tempo di hari yang sama) -> HTTP 201
+        res_equal = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_date': '2026-12-15',
+                'due_date': '2026-12-15',
+                'items': base_items,
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_equal.status_code, 201)
+
+        # 4. due_date > invoice_date -> HTTP 201
+        res_later = self.url_open(
+            '/api/v1/vendor-bills/draft',
+            data=json.dumps({
+                'vendor_name': self.vendor_a.name,
+                'invoice_date': '2026-12-15',
+                'due_date': '2026-12-30',
+                'items': base_items,
+            }),
+            headers=self._auth_headers(),
+        )
+        self.assertEqual(res_later.status_code, 201)
+
+    def test_rate_guard_uses_monotonic_clock_immune_to_ntp_shift(self):
+        """Memverifikasi Rate Guard memakai time.monotonic() (bukan time.time()) sehingga kebal terhadap pergeseran jam NTP."""
+        mono_now = [1000.0]
+
+        def _forbid_wall_clock():
+            raise AssertionError("Rate Guard tidak boleh memanggil time.time()")
+
+        fake_time = SimpleNamespace(
+            monotonic=lambda: mono_now[0],
+            time=_forbid_wall_clock,
+        )
+        orig_last_cleanup = sfa_api_module._rate_limit_last_cleanup
+        _rate_limit_records.clear()
+        sfa_api_module._rate_limit_last_cleanup = mono_now[0]
+        try:
+            with patch.object(sfa_api_module, 'time', fake_time), \
+                 patch.object(sfa_api_module, 'RATE_LIMIT_MAX_REQUESTS', 2):
+                # 1. Dua request pertama dalam jendela monotonic lolos (HTTP 200)
+                for expected_remaining in ('1', '0'):
+                    res_ok = self.url_open('/api/v1/sfa/outlets', headers=self._auth_headers())
+                    self.assertEqual(res_ok.status_code, 200)
+                    self.assertEqual(res_ok.headers.get('X-RateLimit-Remaining'), expected_remaining)
+
+                # 2. Request ke-3 pada timestamp monotonic yang sama -> HTTP 429
+                res_429 = self.url_open('/api/v1/sfa/outlets', headers=self._auth_headers())
+                self.assertEqual(res_429.status_code, 429)
+                self.assertEqual(res_429.headers.get('X-RateLimit-Remaining'), '0')
+
+                # 3. Majukan monotonic +30s (masih dalam window 60s) -> tetap HTTP 429
+                mono_now[0] += 30.0
+                res_still_429 = self.url_open('/api/v1/sfa/outlets', headers=self._auth_headers())
+                self.assertEqual(res_still_429.status_code, 429)
+
+                # 4. Majukan monotonic melewati window 60s (+31s -> total +61s) -> kuota pulih (HTTP 200)
+                mono_now[0] += 31.0
+                res_recovered = self.url_open('/api/v1/sfa/outlets', headers=self._auth_headers())
+                self.assertEqual(res_recovered.status_code, 200)
+                self.assertEqual(res_recovered.headers.get('X-RateLimit-Remaining'), '1')
+        finally:
+            _rate_limit_records.clear()
+            sfa_api_module._rate_limit_last_cleanup = orig_last_cleanup

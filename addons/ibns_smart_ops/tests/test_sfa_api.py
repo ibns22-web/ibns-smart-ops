@@ -760,7 +760,8 @@ class TestSfaApi(HttpCase):
         2. Saat interval pembersihan global (>= 60 detik) tercapai, seluruh timestamp kedaluwarsa
            (> 60 detik) di semua key dibersihkan otomatis untuk mencegah memory leak."""
         stale_ident = "192.168.99.99"
-        now = time.time()
+        now = time.monotonic()
+        orig_last_cleanup = sfa_api_module._rate_limit_last_cleanup
         # Simulasikan timestamp kedaluwarsa 90 detik yang lalu
         _rate_limit_records[stale_ident] = [now - 90.0, now - 80.0]
 
@@ -793,6 +794,7 @@ class TestSfaApi(HttpCase):
             # Bersihkan mock data
             _rate_limit_records.pop(stale_ident, None)
             _rate_limit_records.pop(active_ident, None)
+            sfa_api_module._rate_limit_last_cleanup = orig_last_cleanup
 
     def test_17_invoice_idempotency_sql_constraint(self):
         """Memverifikasi bahwa database PostgreSQL menolak duplikasi sfa_idempotency_key

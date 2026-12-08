@@ -242,6 +242,8 @@ class VendorBillApiController(SfaApiController):
 
             invoice_date = self._parse_iso_date(payload.get('invoice_date'), 'invoice_date')
             due_date = self._parse_iso_date(payload.get('due_date'), 'due_date')
+            if invoice_date and due_date and fields.Date.from_string(due_date) < fields.Date.from_string(invoice_date):
+                raise ValueError("due_date cannot be earlier than invoice_date")
 
             if 'items' in payload and payload.get('items') is not None:
                 items = payload.get('items')
@@ -275,7 +277,7 @@ class VendorBillApiController(SfaApiController):
                 elif item.get('price_unit') is not None:
                     price_raw = item.get('price_unit')
                 else:
-                    price_raw = 0.0
+                    raise ValueError("Item unit_price (or price_unit) is required")
                 price_unit = self._parse_bounded_float(price_raw, 'Item unit_price', allow_zero=True, max_value=MAX_MONETARY_AMOUNT)
 
                 try:
@@ -331,14 +333,31 @@ class VendorBillApiController(SfaApiController):
                     replay_payload, replay_status = replay_res
                     return self._json_response(replay_payload, status=replay_status, rate_headers=rate_headers)
 
+            effective_invoice_date = (
+                fields.Date.from_string(invoice_date)
+                if invoice_date
+                else fields.Date.context_today(partner or user_env['res.partner'])
+            )
+            if due_date and fields.Date.from_string(due_date) < effective_invoice_date:
+                raise ValueError("due_date cannot be earlier than invoice_date")
+
             if not partner:
                 if not auto_create_vendor:
                     raise ValueError("Vendor not found in active company; pass auto_create_vendor=true to create automatically")
-                partner = user_env['res.partner'].create({
-                    'name': vendor_name,
-                    'supplier_rank': 1,
-                    'company_id': user_env.company.id,
-                })
+                self._acquire_advisory_lock(user_env.cr, f"vb_vendor:{user_env.company.id}:{vendor_name.lower()}")
+                user_env.invalidate_all()
+                partner = self._find_vendor_partner(user_env, vendor_name)
+                if partner:
+                    user_env, company_error = self._resolve_record_company(user, user_env, explicit_company, partner, "vendor")
+                    if company_error:
+                        return self._with_rate_limit_headers(company_error, rate_headers)
+                    partner = partner.with_env(user_env)
+                else:
+                    partner = user_env['res.partner'].create({
+                        'name': vendor_name,
+                        'supplier_rank': 1,
+                        'company_id': user_env.company.id,
+                    })
 
             move_vals = {
                 'move_type': 'in_invoice',
@@ -346,7 +365,7 @@ class VendorBillApiController(SfaApiController):
                 'ref': invoice_number or False,
                 'company_id': user_env.company.id,
                 'journal_id': journal.id,
-                'invoice_date': invoice_date or fields.Date.context_today(partner),
+                'invoice_date': invoice_date or effective_invoice_date,
                 'invoice_line_ids': invoice_lines,
             }
             if due_date:

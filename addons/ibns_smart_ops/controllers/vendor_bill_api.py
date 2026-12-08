@@ -1,20 +1,23 @@
-# -*- coding: utf-8 -*-
 import hashlib
 import hmac
 import json
 import logging
 import math
 import re
+
 import psycopg2
+
 try:
     from markupsafe import Markup, escape
 except ImportError:
-    from odoo.tools import Markup, html_escape as escape
-from odoo import http, fields
+    from odoo.tools import Markup
+    from odoo.tools import html_escape as escape
+
+from odoo import fields, http
 from odoo.exceptions import AccessError, UserError, ValidationError
 from odoo.tools import float_compare
+
 from .sfa_api import (
-    SfaApiController,
     MAX_DESCRIPTION_LENGTH,
     MAX_INVOICE_NUMBER_LENGTH,
     MAX_LINE_QUANTITY,
@@ -22,6 +25,7 @@ from .sfa_api import (
     MAX_REASON_LENGTH,
     MAX_VENDOR_BILL_ITEMS,
     MAX_VENDOR_NAME_LENGTH,
+    SfaApiController,
 )
 
 _logger = logging.getLogger(__name__)
@@ -35,7 +39,7 @@ class VendorBillApiController(SfaApiController):
         if raw_value is None:
             return ''
         if not isinstance(raw_value, str):
-            raise ValueError(f"{field_name} must be a date string (YYYY-MM-DD)")
+            raise TypeError(f"{field_name} must be a date string (YYYY-MM-DD)")
         cleaned = raw_value.strip()
         if not cleaned:
             return ''
@@ -215,7 +219,7 @@ class VendorBillApiController(SfaApiController):
             if raw_vendor_name is None:
                 raw_vendor_name = ''
             if not isinstance(raw_vendor_name, str):
-                raise ValueError("vendor_name must be a string")
+                raise TypeError("vendor_name must be a string")
             if len(raw_vendor_name) > MAX_VENDOR_NAME_LENGTH:
                 raise ValueError(f"vendor_name exceeds maximum length of {MAX_VENDOR_NAME_LENGTH} characters")
             vendor_name = raw_vendor_name.strip()
@@ -231,7 +235,7 @@ class VendorBillApiController(SfaApiController):
             if raw_invoice_number is None:
                 raw_invoice_number = ''
             if not isinstance(raw_invoice_number, str):
-                raise ValueError("invoice_number must be a string")
+                raise TypeError("invoice_number must be a string")
             if len(raw_invoice_number) > MAX_INVOICE_NUMBER_LENGTH:
                 raise ValueError(f"invoice_number exceeds maximum length of {MAX_INVOICE_NUMBER_LENGTH} characters")
             invoice_number = raw_invoice_number.strip()
@@ -261,7 +265,7 @@ class VendorBillApiController(SfaApiController):
             total_bill_amount = 0.0
             for item in items:
                 if not isinstance(item, dict):
-                    raise ValueError("Each item in items must be a JSON object")
+                    raise TypeError("Each item in items must be a JSON object")
 
                 qty_raw = item.get('quantity') if item.get('quantity') is not None else 1.0
                 quantity = self._parse_bounded_float(qty_raw, 'Item quantity', allow_zero=False, max_value=MAX_LINE_QUANTITY)
@@ -288,7 +292,7 @@ class VendorBillApiController(SfaApiController):
                 if desc_raw is None:
                     desc_raw = 'Item Supplier'
                 if not isinstance(desc_raw, str):
-                    raise ValueError("Item description must be a string")
+                    raise TypeError("Item description must be a string")
                 if len(desc_raw) > MAX_DESCRIPTION_LENGTH:
                     raise ValueError(f"Item description exceeds maximum length of {MAX_DESCRIPTION_LENGTH} characters")
 
@@ -296,6 +300,7 @@ class VendorBillApiController(SfaApiController):
                     'name': desc_raw.strip() or 'Item Supplier',
                     'quantity': quantity,
                     'price_unit': price_unit,
+                    'tax_ids': [(5, 0, 0)],
                 }
                 if journal.default_account_id:
                     line_vals['account_id'] = journal.default_account_id.id
@@ -422,9 +427,9 @@ class VendorBillApiController(SfaApiController):
                 status=409,
                 rate_headers=rate_headers,
             )
-        except Exception as exc:
+        except Exception:
             user_env.cr.rollback()
-            _logger.exception("Error creating draft vendor bill: %s", str(exc))
+            _logger.exception("Error creating draft vendor bill")
             return self._json_response({"status": "error", "message": "Internal server error"}, status=500, rate_headers=rate_headers)
 
     def _resolve_human_approval_reviewer(self, user, user_env, bill):
@@ -600,7 +605,7 @@ class VendorBillApiController(SfaApiController):
                 status=409,
                 rate_headers=rate_headers,
             )
-        except Exception as exc:
+        except Exception:
             user_env.cr.rollback()
-            _logger.exception("Error flagging vendor bill %s for human approval: %s", bill_id, str(exc))
+            _logger.exception("Error flagging vendor bill %s for human approval", bill_id)
             return self._json_response({"status": "error", "message": "Internal server error"}, status=500, rate_headers=rate_headers)

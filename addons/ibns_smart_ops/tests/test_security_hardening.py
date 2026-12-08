@@ -781,3 +781,48 @@ class TestSfaSecurityHardening(HttpCase):
         finally:
             self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.allow_static_fallback_key', 'False')
             self.env['ir.config_parameter'].sudo().set_param('ibns_smart_ops.sfa_api_user_id', False)
+
+    def test_vendor_bill_clears_default_account_taxes(self):
+        """Memverifikasi pajak default pada default_account_id jurnal pembelian tidak ikut terpasang pada draft vendor bill."""
+        purchase_journal = self.env['account.journal'].search([
+            ('type', '=', 'purchase'),
+            ('company_id', '=', self.company_a.id),
+        ], limit=1)
+        self.assertTrue(purchase_journal)
+        if not purchase_journal.default_account_id:
+            expense_acc = self.env['account.account'].create({
+                'name': 'Beban Uji Pajak Default',
+                'code': f'519{uuid.uuid4().hex[:4]}',
+                'account_type': 'expense',
+                'company_ids': [(6, 0, [self.company_a.id])],
+            })
+            purchase_journal.default_account_id = expense_acc
+
+        default_tax = self.env['account.tax'].create({
+            'name': f'PPN Masukan Uji {uuid.uuid4().hex[:6]}',
+            'amount': 11.0,
+            'amount_type': 'percent',
+            'type_tax_use': 'purchase',
+            'company_id': self.company_a.id,
+        })
+        orig_tax_ids = purchase_journal.default_account_id.tax_ids.ids
+        try:
+            purchase_journal.default_account_id.write({'tax_ids': [(6, 0, [default_tax.id])]})
+            res = self.url_open(
+                '/api/v1/vendor-bills/draft',
+                data=json.dumps({
+                    'vendor_name': self.vendor_a.name,
+                    'invoice_number': f'INV-TAX-{uuid.uuid4().hex[:6]}',
+                    'items': [{'description': 'Suku Cadang Tanpa Pajak Implisit', 'quantity': 2, 'unit_price': 250000}],
+                }),
+                headers=self._auth_headers(),
+            )
+            self.assertEqual(res.status_code, 201)
+            payload = res.json()
+            self.assertEqual(payload.get('amount_total'), 500000.0)
+            bill = self.env['account.move'].browse(payload['vendor_bill_id'])
+            self.assertEqual(bill.amount_total, 500000.0)
+            self.assertEqual(bill.amount_tax, 0.0)
+            self.assertFalse(bill.invoice_line_ids.mapped('tax_ids'))
+        finally:
+            purchase_journal.default_account_id.write({'tax_ids': [(6, 0, orig_tax_ids)]})

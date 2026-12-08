@@ -372,7 +372,8 @@ Membuat Draft Vendor Bill (`account.move`, `move_type='in_invoice'`) dalam statu
 - `X-Company-Id: <COMPANY_ID>` *(opsional; pemilih konteks multi-perusahaan)*
 
 #### Spesifikasi Payload Request (JSON Body)
-- `vendor_name` *(string, wajib; alias `supplier`)*: Nama supplier. Dicari secara *case-insensitive* (`ilike`) pada `res.partner` dalam cakupan `[False, user_env.company.id]`; jika belum tersedia, sistem otomatis membuat partner supplier baru (`supplier_rank=1`).
+- `vendor_name` *(string, wajib; alias `supplier`)*: Nama supplier. Dicari secara eksak *case-insensitive* (`=ilike`) pada `res.partner` dalam cakupan `[False, user_env.company.id]`. Jika belum tersedia, request ditolak dengan HTTP `400` kecuali `auto_create_vendor` dikirim sebagai `true`.
+- `auto_create_vendor` *(boolean, opsional; default `false`)*: Opt-in untuk membuat partner supplier baru secara otomatis (`supplier_rank=1`, terikat pada `user_env.company.id`) apabila `vendor_name` belum terdaftar di perusahaan aktif.
 - `invoice_number` *(string, opsional)*: Nomor referensi faktur supplier yang disimpan pada `account.move.ref`.
 - `invoice_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal faktur yang divalidasi dengan `fields.Date.from_string()`. Jika dikosongkan, otomatis menggunakan tanggal konteks hari ini.
 - `due_date` *(string `YYYY-MM-DD`, opsional)*: Tanggal jatuh tempo pembayaran (`invoice_date_due`) yang divalidasi dengan `fields.Date.from_string()`.

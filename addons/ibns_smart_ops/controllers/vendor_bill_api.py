@@ -240,6 +240,7 @@ class VendorBillApiController(SfaApiController):
                     'name': desc_raw.strip() or 'Item Supplier',
                     'quantity': quantity,
                     'price_unit': price_unit,
+                    'tax_ids': [(5, 0, 0)],
                 }
                 if journal.default_account_id:
                     line_vals['account_id'] = journal.default_account_id.id
